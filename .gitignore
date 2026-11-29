@@ -35,4 +35,7 @@ scratch/
 .codebase-memory/
 .archify/
 *_backup.py
+backups/
+*.sql
+*.json.gz
 dfy-tb-mis-application-runtime.jpeg

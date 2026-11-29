@@ -40,17 +40,22 @@ BACKUP_ADVISORY_LOCK_ID = 749281
 BACKUP_SEMAPHORE = asyncio.Semaphore(1)
 BACKUP_RETENTION_DAYS = 30
 
-# The 19 Base Tables in Topological FK Dependency Order (Tiers 1 -> 4)
+# The 25 Base Tables in Topological FK Dependency Order (Tiers 1 -> 4)
 BACKUP_TABLES = [
     # Tier 1: Root Parents (0 Foreign Keys)
     "districts",
     "admin_users",
     "district_targets",
     "pacing_settings",
+    "travel_allowance_settings",
+    "broadcast_alerts",
+    "kpi_skeleton_cache",
     # Tier 2: Intermediate Parents (Depend solely on Tier 1)
     "staff_directory",
     "admin_permissions",
     "admin_district_access",
+    "travel_allowance_permissions",
+    "travel_allowance_rosters",
     # Tier 3: Transaction Parents (Depend on Tier 1 and Tier 2)
     "daily_field_reports",
     "daily_staff_leaves",
@@ -59,6 +64,7 @@ BACKUP_TABLES = [
     "admin_audit_logs",
     "nikshay_verified_patients",
     "nikshay_sync_runs",
+    "travel_allowance_daily_logs",
     # Tier 4: Transaction Children (Depend on Tier 3)
     "report_kpi_entries",
     "report_fdc_details",
@@ -67,8 +73,7 @@ BACKUP_TABLES = [
     "nikshay_sync_grace_records",
 ]
 
-# The 17 Tables with PostgreSQL GENERATED ALWAYS AS IDENTITY Sequences
-# (Excludes 'district_targets' and 'pacing_settings' which use text primary keys)
+# Tables with PostgreSQL sequences (IDENTITY or serial nextval)
 IDENTITY_TABLES = [
     "admin_audit_logs",
     "admin_district_access",
@@ -77,6 +82,7 @@ IDENTITY_TABLES = [
     "daily_field_reports",
     "daily_staff_leaves",
     "districts",
+    "kpi_skeleton_cache",
     "nikshay_sync_flagged_records",
     "nikshay_sync_grace_records",
     "nikshay_sync_runs",
@@ -87,6 +93,8 @@ IDENTITY_TABLES = [
     "report_visited_names",
     "staff_directory",
     "staff_targets",
+    "travel_allowance_daily_logs",
+    "travel_allowance_rosters",
 ]
 
 # Resolution 2 Partitioning for Tier 1-3 Tables
@@ -98,6 +106,12 @@ GROUP_A_TABLES = {
     "district_targets",
     "pacing_settings",
     "admin_permissions",
+    "travel_allowance_settings",
+    "travel_allowance_permissions",
+    "travel_allowance_rosters",
+    "travel_allowance_daily_logs",
+    "kpi_skeleton_cache",
+    "broadcast_alerts",
 }
 
 GROUP_B_TABLES = {
@@ -173,7 +187,7 @@ def _sync_dump_table_data(table_name: str) -> List[Dict[str, Any]]:
             return []
         import psycopg2.extras
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute(f'SELECT * FROM "{table_name}" ORDER BY id ASC;')
+            cur.execute(f'SELECT * FROM "{table_name}" ORDER BY 1 ASC;')
             rows = cur.fetchall()
             return [dict(r) for r in rows] if rows else []
 
@@ -242,7 +256,7 @@ def _sync_create_database_snapshot(source: str = "automated_daily") -> Dict[str,
                         uncompressed_bytes_count += len(key_chunk)
 
                         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                            cur.execute(f'SELECT * FROM "{table_name}" ORDER BY id ASC;')
+                            cur.execute(f'SELECT * FROM "{table_name}" ORDER BY 1 ASC;')
                             first_row = True
                             while True:
                                 batch = cur.fetchmany(1000)
