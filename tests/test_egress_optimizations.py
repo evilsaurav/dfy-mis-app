@@ -273,6 +273,9 @@ def test_realtime_sync_endpoint_and_echo_dedup():
     assert "district_rev" in data
     assert len(resp.content) < 256
 
+    with patch.dict(os.environ, {"SUPABASE_SERVICE_ROLE_KEY": "", "SUPABASE_KEY": "", "SUPABASE_SERVICE_KEY": "render_key_ok"}):
+        assert realtime_sync._get_supabase_key() == "render_key_ok"
+
 
 def test_backup_edge_function_path_and_fallback():
     from backend.routers.backup import _try_create_backup_via_edge_function

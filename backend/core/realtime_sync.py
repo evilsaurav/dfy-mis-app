@@ -166,6 +166,15 @@ def _handle_realtime_change(payload: Any) -> None:
         logger.debug(f"[realtime-sync] Change handler notice: {exc}")
 
 
+def _get_supabase_key() -> str:
+    return (
+        os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+        or os.environ.get("SUPABASE_SERVICE_KEY")
+        or os.environ.get("SUPABASE_KEY")
+        or ""
+    ).strip()
+
+
 async def _realtime_worker_loop() -> None:
     """Maintain optional WebSocket subscription to Supabase Realtime postgres_changes."""
     global _realtime_blocked_until
@@ -177,7 +186,7 @@ async def _realtime_worker_loop() -> None:
             continue
 
         sb_url = (os.environ.get("SUPABASE_URL") or "").strip().rstrip("/")
-        sb_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_KEY") or "").strip()
+        sb_key = _get_supabase_key()
         if not sb_url or not sb_key:
             return
 
@@ -253,7 +262,7 @@ async def start_realtime_invalidator() -> None:
     if enabled in ("0", "false", "no", "off"):
         return
     sb_url = (os.environ.get("SUPABASE_URL") or "").strip()
-    sb_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_KEY") or "").strip()
+    sb_key = _get_supabase_key()
     if not sb_url or not sb_key:
         return
     if _realtime_task and not _realtime_task.done():
