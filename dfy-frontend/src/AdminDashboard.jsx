@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { getCachedDashboardData, setCachedDashboardData, clearCachedDashboardData, clearAllAdminCache } from './adminCache';
 import { getOperationalMonth, getPreviousMonth } from './utils/operationalMonth';
+import { primeSyncVersion, checkSyncVersionChanged, subscribeSupabaseRealtime } from './utils/realtimeSync';
 
 // Export & Re-export domain constants & helpers
 export {
@@ -817,16 +818,23 @@ export default function AdminDashboard() {
 
   useEffect(() => {
     if (!isAuthenticated) return;
-    const intervalId = setInterval(() => {
-      if (document.hidden) return;
-      fetchData(false, true);
-    }, 45000);
+    const API_BASE_URL = import.meta.env.VITE_API_URL || "https://dfy-mis-app.onrender.com";
+    primeSyncVersion(API_BASE_URL, month);
 
-    const handleFocus = () => {
+    const intervalId = setInterval(async () => {
+      if (document.hidden) return;
+      if (await checkSyncVersionChanged(API_BASE_URL, month)) {
+        fetchData(false, true);
+      }
+    }, 120000);
+
+    const handleFocus = async () => {
       const now = Date.now();
       if (now - lastFocusSyncRef.current > 30000) {
         lastFocusSyncRef.current = now;
-        fetchData(false, true);
+        if (await checkSyncVersionChanged(API_BASE_URL, month)) {
+          fetchData(false, true);
+        }
         refreshCurrentUserProfile().catch((err) => {
           console.warn("Profile refresh check on focus:", err?.message || err);
         });
@@ -834,9 +842,21 @@ export default function AdminDashboard() {
     };
     window.addEventListener('focus', handleFocus);
 
+    const unsubscribeRealtime = subscribeSupabaseRealtime({
+      supabaseUrl: import.meta.env.VITE_SUPABASE_URL,
+      supabaseAnonKey: import.meta.env.VITE_SUPABASE_ANON_KEY,
+      enabled: import.meta.env.VITE_ENABLE_REALTIME === 'true',
+      onDatabaseChange: () => {
+        if (!document.hidden) {
+          fetchData(false, true);
+        }
+      },
+    });
+
     return () => {
       clearInterval(intervalId);
       window.removeEventListener('focus', handleFocus);
+      unsubscribeRealtime();
     };
   }, [isAuthenticated, month, refreshCurrentUserProfile]);
 

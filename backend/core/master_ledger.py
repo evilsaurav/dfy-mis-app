@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone, date
 from typing import Optional, Dict, Any, List, Set
 
 from backend.core.cache import cache, ACTIVE_MONTHLY_CACHE_KEYS
+from backend.core.cloud_cache import load_compressed_json, save_compressed_json, invalidate_local_snapshot
 from backend.core.database import db
 from backend.core.helpers import (
     get_ist_now,
@@ -20,6 +21,7 @@ from backend.core.helpers import (
     get_month_date_range
 )
 from backend.core.supabase import pg_query_table, pg_fetch_one, pg_upsert_row, pg_execute_raw
+from backend.core.realtime_sync import bump_sync_version
 
 
 STAFF_CACHE_KEY_RAW = "staff_directory_raw_records"
@@ -358,12 +360,15 @@ def record_report_mutation(
         else:
             cache.delete_prefix("attendance_")
 
-        # 4. Cascade Alerts (Scoped by District)
+        # 4. Cascade Alerts (Scoped by District & Month)
         if target_districts:
             for td in target_districts:
                 cache.delete_prefix(f"cascade_alerts_{td}_")
+            cache.delete_prefix("cascade_alerts_All_")
         else:
             cache.delete_prefix("cascade_alerts_")
+        if month_prefix:
+            cache.delete_prefix(f"cascade_alerts_{month_prefix}")
 
         # 5. Top Performers Cache Invalidation
         if month_prefix:
@@ -388,8 +393,36 @@ def record_report_mutation(
             })
             if len(DELETED_REPORTS_TOMBSTONES) > 500:
                 DELETED_REPORTS_TOMBSTONES.pop(0)
+        # 8. Invalidate compressed L2 snapshots for touched month & destructive registry mutations
+        if month_prefix:
+            invalidate_local_snapshot(f"month_{month_prefix}")
+        is_destructive = action in ("edit", "edit_id", "delete", "repair", "force_refresh") or str(action).startswith("delete")
+        if is_destructive:
+            if target_districts:
+                for td in target_districts:
+                    invalidate_local_snapshot(f"notif_reg_{td.lower().replace(' ', '_')}")
+            else:
+                invalidate_local_snapshot("notif_reg_")
+        bump_sync_version(district=clean_dist, month_prefix=month_prefix, doc_id=doc_id)
     except Exception as e:
         print(f"[Mutation Tracking Notice] Non-fatal cache tracking issue: {e}")
+
+def _touch_monthly_lru_cache(full_cache_key: str, cur_op_m: Optional[str] = None) -> None:
+    """Promote accessed month in LRU while keeping bound <= 2 and pinning active operational month."""
+    if full_cache_key in ACTIVE_MONTHLY_CACHE_KEYS:
+        ACTIVE_MONTHLY_CACHE_KEYS.remove(full_cache_key)
+    ACTIVE_MONTHLY_CACHE_KEYS.append(full_cache_key)
+    if len(ACTIVE_MONTHLY_CACHE_KEYS) > 2:
+        active_m = cur_op_m or get_ist_now().strftime("%Y-%m")
+        cur_active_key = f"shared_raw_month_{active_m}"
+        evict_idx = 0
+        if ACTIVE_MONTHLY_CACHE_KEYS[0] == cur_active_key and len(ACTIVE_MONTHLY_CACHE_KEYS) > 1:
+            evict_idx = 1
+        evicted_key = ACTIVE_MONTHLY_CACHE_KEYS.pop(evict_idx)
+        cache.delete(evicted_key)
+        cache.delete_prefix(f"{evicted_key}_")
+        gc.collect()
+
 
 async def get_raw_monthly_reports(
     month_prefix: str, 
@@ -431,14 +464,7 @@ async def get_raw_monthly_reports(
         cached_full = cache.get(full_cache_key)
         if cached_full is not None and isinstance(cached_full, list):
             # LRU update: promote accessed month to most-recently-used
-            if full_cache_key in ACTIVE_MONTHLY_CACHE_KEYS:
-                ACTIVE_MONTHLY_CACHE_KEYS.remove(full_cache_key)
-            ACTIVE_MONTHLY_CACHE_KEYS.append(full_cache_key)
-            if len(ACTIVE_MONTHLY_CACHE_KEYS) > 2:
-                evicted_key = ACTIVE_MONTHLY_CACHE_KEYS.pop(0)
-                cache.delete(evicted_key)
-                cache.delete_prefix(f"{evicted_key}_")
-                gc.collect()
+            _touch_monthly_lru_cache(full_cache_key)
 
             if clean_dists:
                 return [d for d in cached_full if canonicalize_district(d.get("working_place") or d.get("district", "")) in clean_dists]
@@ -450,9 +476,20 @@ async def get_raw_monthly_reports(
             if cached_dist is not None and isinstance(cached_dist, list):
                 return cached_dist
 
+        # 2b. Check L2 Compressed Disk / Supabase Storage CDN for closed historical months (< current month)
+        cur_op_m = get_ist_now().strftime("%Y-%m")
+        if month_prefix and month_prefix < cur_op_m:
+            snap_list = load_compressed_json(f"month_{month_prefix}", max_age_seconds=86400, try_cloud=True)
+            if isinstance(snap_list, list) and len(snap_list) > 0:
+                cache.set(full_cache_key, snap_list, ttl=3600)
+                _touch_monthly_lru_cache(full_cache_key, cur_op_m=cur_op_m)
+                if clean_dists:
+                    return [d for d in snap_list if canonicalize_district(d.get("working_place") or d.get("district", "")) in clean_dists]
+                return snap_list
+
     start_date, end_date = get_month_date_range(month_prefix)
 
-    # 3. Try PostgreSQL primary source first
+    # 3. Try PostgreSQL primary source first (slim column projection avoids 30+ unused columns)
     raw_list = []
     try:
         where_clause = "WHERE r.date_of_reporting >= %s AND r.date_of_reporting <= %s"
@@ -464,7 +501,14 @@ async def get_raw_monthly_reports(
 
         hydrated_sql = f"""
             WITH target_reports AS (
-                SELECT r.* FROM daily_field_reports r
+                SELECT
+                    r.id, r.legacy_doc_id, r.fo_name, r.working_place, r.date_of_reporting,
+                    r.timestamp_completed, r.created_at, r.submitted_morning_time,
+                    r.morning_submission_label, r.is_next_day_submission,
+                    r.total_km, r.morning_km, r.evening_km,
+                    r.remark, r.admin_remark, r.admin_remark_by,
+                    r.submission_count, r.is_override_used, r.last_edited_at
+                FROM daily_field_reports r
                 {where_clause}
             ),
             kpi_agg AS (
@@ -622,15 +666,22 @@ async def get_raw_monthly_reports(
     # Save statewide monthly cache
     cache.set(full_cache_key, raw_list, ttl=3600) # 1-hour shared cache
 
-    # Enforce LRU 2-Month Bound & RAM Watchdog
-    if full_cache_key in ACTIVE_MONTHLY_CACHE_KEYS:
-        ACTIVE_MONTHLY_CACHE_KEYS.remove(full_cache_key)
-    ACTIVE_MONTHLY_CACHE_KEYS.append(full_cache_key)
-    if len(ACTIVE_MONTHLY_CACHE_KEYS) > 2:
-        evicted_key = ACTIVE_MONTHLY_CACHE_KEYS.pop(0)
-        cache.delete(evicted_key)
-        cache.delete_prefix(f"{evicted_key}_")
-        gc.collect()
+    # Persist compressed L2/Cloud Storage snapshot only for statewide closed months (prevents Sub-Admin pollution)
+    cur_op_m = get_ist_now().strftime("%Y-%m")
+    if month_prefix and month_prefix < cur_op_m and raw_list:
+        try:
+            import threading
+            threading.Thread(
+                target=save_compressed_json,
+                args=(f"month_{month_prefix}", raw_list),
+                kwargs={"cache_control_seconds": 86400, "upload_cloud": True},
+                daemon=True,
+            ).start()
+        except Exception:
+            pass
+
+    # Enforce LRU 2-Month Bound (pin active month) & RAM Watchdog
+    _touch_monthly_lru_cache(full_cache_key, cur_op_m=cur_op_m)
 
     return raw_list
 

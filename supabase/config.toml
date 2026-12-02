@@ -1,0 +1,2 @@
+[functions.backup-and-snapshot]
+verify_jwt = false

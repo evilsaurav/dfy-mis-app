@@ -14,7 +14,9 @@ import {
   saveFoCohortCache,
   mergeServerCohortSync,
   applyOptimisticCohortPlusOne,
-  computeMonthCohortStats
+  computeMonthCohortStats,
+  saveFoCascadeCache,
+  getFoCascadeCache
 } from './offlineQueue'
 import { downloadOrShareCanvas } from './canvasShare'
 import { getOperationalMonth } from './utils/operationalMonth'
@@ -5852,16 +5854,27 @@ function App() {
     }
   };
 
-  const fetchFoCascadeAlerts = async (district, fo_name) => {
+  const fetchFoCascadeAlerts = async (district, fo_name, force = false) => {
     if (!district || !fo_name) return;
     try {
+      const cached = getFoCascadeCache(district, fo_name);
+      if (cached) {
+        setCascadeAlerts(cached.alerts || []);
+        setCascadeSummary(cached.summary || {});
+        if (!force && cached.isFresh) {
+          return;
+        }
+      }
       setLoadingCascadeAlerts(true);
       const API_BASE_URL = import.meta.env.VITE_API_URL || "https://dfy-mis-app.onrender.com";
       const res = await fetch(`${API_BASE_URL}/api/reports/cascade-alerts?district=${encodeURIComponent(district)}&fo_name=${encodeURIComponent(fo_name)}`);
       if (res.ok) {
         const json = await res.json();
-        setCascadeAlerts(json.data?.alerts || []);
-        setCascadeSummary(json.data?.summary || {});
+        const alerts = json.data?.alerts || [];
+        const summary = json.data?.summary || {};
+        setCascadeAlerts(alerts);
+        setCascadeSummary(summary);
+        saveFoCascadeCache(district, fo_name, alerts, summary);
       }
     } catch (e) {
       console.warn("Failed to fetch FO cascade alerts", e);
@@ -6131,8 +6144,6 @@ function App() {
           setIsLoggedIn(true);
           if (!isOffline) {
             fetchFoBroadcasts(canonicalWp);
-            fetchFoCascadeAlerts(canonicalWp, session.fo_name);
-            fetchAndStoreDistrictRegistry(canonicalWp);
 
             // Check if today's report was already submitted to keep form inputs blank & show banner
             const API_BASE_URL = import.meta.env.VITE_API_URL || "https://dfy-mis-app.onrender.com";
@@ -6515,9 +6526,6 @@ function App() {
         setIsSubmitting(false);
         if (typeof navigator !== 'undefined' && navigator.onLine) {
           fetchFoBroadcasts(formData.working_place);
-          fetchFoCascadeAlerts(formData.working_place, formData.fo_name);
-          fetchFoMonthlyHistory(formData.working_place, formData.fo_name, formData.pin);
-          fetchAndStoreDistrictRegistry(formData.working_place);
         }
         showToast(
           typeof navigator !== 'undefined' && !navigator.onLine 
@@ -7070,7 +7078,7 @@ function App() {
         });
         setShowPostSubmitSuccess(true);
         fetchFoMonthlyHistory(formData.working_place, formData.fo_name, formData.pin);
-        fetchFoCascadeAlerts(formData.working_place, formData.fo_name);
+        fetchFoCascadeAlerts(formData.working_place, formData.fo_name, true);
         fetchAndStoreDistrictRegistry(formData.working_place);
         await applyCohortPlusOneLocal(payload);
       } else {
@@ -7412,7 +7420,7 @@ function App() {
                 <button
                   type="button"
                   onClick={() => {
-                    fetchFoCascadeAlerts(formData.working_place, formData.fo_name);
+                    fetchFoCascadeAlerts(formData.working_place, formData.fo_name, true);
                     syncFoCohortCompliance(formData.working_place, formData.fo_name, formData.pin, true);
                   }}
                   disabled={loadingCascadeAlerts || isSyncingCohort}
@@ -7451,7 +7459,7 @@ function App() {
                 onAutofill={handleAutofillPendingId}
                 showToast={showToast}
                 onRefresh={() => {
-                  fetchFoCascadeAlerts(formData.working_place, formData.fo_name);
+                  fetchFoCascadeAlerts(formData.working_place, formData.fo_name, true);
                   syncFoCohortCompliance(formData.working_place, formData.fo_name, formData.pin, true);
                 }}
                 fullView={true}

@@ -1,10 +1,8 @@
 name: Daily Database Backup Trigger
 on:
   schedule:
-    # 18:10 UTC = 11:40 PM IST (Cutoff protection backup for Supabase migration)
-    - cron: '10 18 * * *'
-    # 20:30 UTC = 02:00 AM IST (Standard off-peak hours)
-    - cron: '30 20 * * *'
+    # 18:30 UTC = 12:00 AM IST (Midnight IST — single daily run saves 50% backup DB egress)
+    - cron: '30 18 * * *'
   workflow_dispatch: # Allows manual trigger from GitHub Actions UI anytime
 
 jobs:

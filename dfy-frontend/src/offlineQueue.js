@@ -670,3 +670,58 @@ export const computeMonthCohortStats = (monthPatientsMap) => {
     indicators
   };
 };
+
+// =========================================================================
+// FO CASCADE ALERTS 2-HOUR CACHE LAYER (REDUCES REPEAT EGRESS)
+// =========================================================================
+export const FO_CASCADE_CACHE_TTL_MS = 2 * 60 * 60 * 1000;
+const CASCADE_MEMORY_CACHE = new Map();
+
+export const getCascadeCacheKey = (district, foName) => {
+  const cleanD = String(district || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  const cleanF = String(foName || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  return `dfy_fo_cascade_${cleanD}_${cleanF}`;
+};
+
+export const saveFoCascadeCache = (district, foName, alerts, summary = {}) => {
+  const key = getCascadeCacheKey(district, foName);
+  const record = {
+    alerts: Array.isArray(alerts) ? alerts : [],
+    summary: summary || {},
+    savedAt: Date.now()
+  };
+  CASCADE_MEMORY_CACHE.set(key, record);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(key, JSON.stringify(record));
+    }
+  } catch (e) {
+    // Ignore private mode / quota errors; in-memory Map fallback remains valid
+  }
+  return record;
+};
+
+export const getFoCascadeCache = (district, foName, maxAgeMs = FO_CASCADE_CACHE_TTL_MS) => {
+  const key = getCascadeCacheKey(district, foName);
+  let record = CASCADE_MEMORY_CACHE.get(key) || null;
+  if (!record) {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const raw = window.localStorage.getItem(key);
+        if (raw) {
+          record = JSON.parse(raw);
+          if (record) CASCADE_MEMORY_CACHE.set(key, record);
+        }
+      }
+    } catch (e) {
+      record = null;
+    }
+  }
+  if (!record || !Array.isArray(record.alerts)) return null;
+  const ageMs = Date.now() - Number(record.savedAt || 0);
+  return {
+    ...record,
+    isFresh: ageMs >= 0 && ageMs < maxAgeMs
+  };
+};
+

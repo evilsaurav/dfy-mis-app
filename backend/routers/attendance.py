@@ -527,13 +527,14 @@ async def get_today_attendance(
         user_scope = admin.get("user_id") or admin.get("username") or admin.get("role", "admin")
         cache_key = f"attendance_{target_date}_{effective_dist}_{user_scope}"
 
-        # Live bypass: Attendance Radar reads directly from database for 100% real-time accuracy
-        # if force_refresh:
-        #     cache.delete(cache_key)
-        # else:
-        #     cached = cache.get(cache_key)
-        #     if cached is not None:
-        #         return cached
+        if force_refresh:
+            cache.delete(cache_key)
+            cache.delete(f"daily_leaves_date_{target_date}")
+        else:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return cached
+        # 45s micro-cache (auto-invalidated on report submit/leave/edit)
 
         try:
             target_dt = datetime.strptime(target_date, "%Y-%m-%d").date()
@@ -569,7 +570,16 @@ async def get_today_attendance(
             all_candidate_docs = []
             pg_rows = []
             try:
-                date_sql = "SELECT * FROM daily_field_reports r WHERE (r.date_of_reporting = %s OR r.date_of_reporting = %s)"
+                date_sql = """
+                    SELECT r.id, r.legacy_doc_id, r.fo_name, r.working_place, r.date_of_reporting,
+                           r.timestamp_completed, r.created_at, r.submitted_morning_time,
+                           r.is_next_day_submission, r.morning_submission_label,
+                           r.submission_count, r.total_km, r.morning_km, r.evening_km,
+                           COALESCE(r.legacy_count_notifications, 0) AS legacy_count_notifications,
+                           COALESCE((SELECT COUNT(*) FROM report_kpi_entries k WHERE k.report_id = r.id), 0) AS total_ids
+                    FROM daily_field_reports r
+                    WHERE (r.date_of_reporting = %s OR r.date_of_reporting = %s)
+                """
                 sql_params = [target_date, next_date or target_date]
                 if allowed_dist_set is not None and len(allowed_dist_set) > 0:
                     date_sql += " AND (LOWER(TRIM(r.working_place)) = ANY(%s) OR r.district_id::text = ANY(%s))"
@@ -579,35 +589,9 @@ async def get_today_attendance(
                 pg_rows = pg_execute_raw(date_sql, sql_params, fetch=True) or []
 
                 if pg_rows:
-                    report_ids = [r["id"] for r in pg_rows if r.get("id")]
-                    kpi_by_rep = defaultdict(lambda: defaultdict(list))
-                    visited_by_rep = defaultdict(list)
-                    if report_ids:
-                        try:
-                            k_rows = pg_execute_raw(
-                                "SELECT report_id, category, patient_id FROM report_kpi_entries WHERE report_id = ANY(%s)",
-                                [report_ids], fetch=True
-                            ) or []
-                            for kr in k_rows:
-                                kpi_by_rep[kr["report_id"]][kr["category"]].append(kr["patient_id"])
-                        except Exception as k_err:
-                            logger.debug(f"[get_today_attendance] child kpi fetch notice: {k_err}")
-                        try:
-                            v_rows = pg_execute_raw(
-                                "SELECT report_id, name FROM report_visited_names WHERE report_id = ANY(%s) ORDER BY position ASC",
-                                [report_ids], fetch=True
-                            ) or []
-                            for vr in v_rows:
-                                visited_by_rep[vr["report_id"]].append(vr["name"])
-                        except Exception as v_err:
-                            logger.debug(f"[get_today_attendance] child visited fetch notice: {v_err}")
-
                     seen_doc_ids = set()
                     for row in pg_rows:
                         item = dict(row)
-                        r_id = item.get("id")
-                        kpi_map = kpi_by_rep.get(r_id, {})
-                        names_list = visited_by_rep.get(r_id, [])
 
                         if hasattr(item.get("date_of_reporting"), "strftime"):
                             item["date_of_reporting"] = item["date_of_reporting"].strftime("%Y-%m-%d")
@@ -625,29 +609,10 @@ async def get_today_attendance(
                             continue
                         seen_doc_ids.add(did)
 
-                        for list_field in (
-                            "notification_ids", "hiv_dm_ids", "dbt_ids", "sample_collection_ids",
-                            "sample_tested_ids", "outcome_assigned_ids", "home_visit_ids",
-                            "contact_tracing_ids", "follow_up_ids", "face_to_face_ids",
-                            "presumptive_ids", "fdc_provided_ids", "differentiated_tb_ids",
-                            "tpt_treatment_start_ids", "tpt_presumptive_ids",
-                            "adhar_face_authentication_ids", "consent_with_id_ids",
-                            "culture_dst_ids", "kit_consumption_ids", "documents_ids"
-                        ):
-                            if list_field in kpi_map:
-                                item[list_field] = kpi_map[list_field]
-                            else:
-                                val = item.get(list_field)
-                                if isinstance(val, str):
-                                    try:
-                                        import json as _json
-                                        item[list_field] = _json.loads(val)
-                                    except Exception:
-                                        item[list_field] = []
-                                elif not isinstance(val, list):
-                                    item[list_field] = []
-
-                        item["visited_names"] = names_list if names_list else (item.get("visited_names") or [])
+                        inline_kpi = item.get("_kpi_json")
+                        if isinstance(inline_kpi, dict) and inline_kpi:
+                            for lf, lv in inline_kpi.items():
+                                item[lf] = lv
                         all_candidate_docs.append(item)
             except Exception as pg_e:
                 logger.debug(f"[get_today_attendance] Direct PG date query notice: {pg_e}")
@@ -719,8 +684,8 @@ async def get_today_attendance(
                 allowed_dist_set=allowed_dist_set,
                 inactive_staff_keys=inactive_staff_keys
             )
-            # Live bypass: Attendance Radar returns live fresh results without caching
-            # cache.set(cache_key, result, ttl=600)
+            if not is_mock_env:
+                cache.set(cache_key, result, ttl=45)
             return result
         except HTTPException:
             raise

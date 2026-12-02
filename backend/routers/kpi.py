@@ -231,9 +231,19 @@ def generate_district_kpi_bytes(
             detail=f"Failed to compute roster fingerprint for {district}: {str(e)}"
         )
 
-    # 3. Resolve skeleton bytes (in-memory SimpleTTLCache -> DB table -> fresh build)
+    # 3. Resolve skeleton bytes (in-memory -> Cloud Storage CDN / L2 disk -> DB table -> fresh build)
+    from backend.core.cloud_cache import load_blob_bytes, save_blob_bytes
     skeleton_cache_key = f"kpi_skeleton_{district}_{roster_fingerprint}"
+    cloud_blob_key = f"skeletons/{district.lower().replace(' ', '_')}_{roster_fingerprint}.xlsx"
     skeleton_bytes = cache.get(skeleton_cache_key)
+
+    if skeleton_bytes is None:
+        skeleton_bytes = load_blob_bytes(cloud_blob_key, max_age_seconds=604800, try_cloud=True)
+        if skeleton_bytes is not None:
+            try:
+                cache.set(skeleton_cache_key, skeleton_bytes, ttl=86400)
+            except Exception as e:
+                logger.warning(f"Notice setting in-memory cache for {skeleton_cache_key}: {e}")
 
     if skeleton_bytes is None:
         try:
@@ -252,6 +262,7 @@ def generate_district_kpi_bytes(
             raw_b = db_rows[0]["skeleton_bytes"]
             skeleton_bytes = bytes(raw_b) if isinstance(raw_b, (bytes, memoryview)) else raw_b
             try:
+                save_blob_bytes(cloud_blob_key, skeleton_bytes, cache_control_seconds=604800, upload_cloud=True)
                 cache.set(skeleton_cache_key, skeleton_bytes, ttl=86400)
             except Exception as e:
                 logger.warning(f"Notice setting in-memory cache for {skeleton_cache_key}: {e}")
@@ -279,6 +290,7 @@ def generate_district_kpi_bytes(
                 )
 
             try:
+                save_blob_bytes(cloud_blob_key, skeleton_bytes, cache_control_seconds=604800, upload_cloud=True)
                 cache.set(skeleton_cache_key, skeleton_bytes, ttl=86400)
             except Exception as e:
                 logger.warning(f"Notice setting in-memory cache for {skeleton_cache_key}: {e}")

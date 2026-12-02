@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 from backend.core.database import db, project_id, ENABLE_IN_MEMORY_DERIVATION
 from backend.core.cache import cache
+from backend.core.realtime_sync import get_sync_version
 from backend.core.security import get_current_admin, verify_password, get_optional_admin
 from backend.core.helpers import (
     get_ist_now,
@@ -215,14 +216,21 @@ async def get_dashboard_data(req: DashboardRequest, admin: dict = Depends(get_cu
                     }
 
             if req.force_refresh:
-                record_report_mutation("force_refresh")
-                cache.delete_prefix("dist_notif_registry_")
-                cache.delete_prefix("dash_")
-                cache.delete_prefix("shared_raw_month_")
-                cache.delete_prefix("attendance_")
-                cache.delete_prefix("dupe_audit_")
-                cache.delete_prefix("cascade_alerts_")
-                if not allowed_dist_set:
+                record_report_mutation("force_refresh", date=f"{req.month_prefix}-01")
+                # Scoped invalidation: never nuke unrelated months, other districts' registries, or staff directory
+                cache.delete_prefix(f"dash_{req.month_prefix}_")
+                cache.delete_prefix(f"dupe_audit_{req.month_prefix}")
+                cache.delete_prefix(f"statewide_top_{req.month_prefix}")
+                if allowed_dist_set:
+                    dist_tag = "_".join(sorted(allowed_dist_set)).replace(" ", "_").lower()
+                    cache.delete(f"shared_raw_month_{req.month_prefix}_{dist_tag}")
+                    for d_name in allowed_dist_set:
+                        cache.delete_prefix(f"dist_notif_registry_{d_name}_")
+                        cache.delete_prefix(f"cascade_alerts_{d_name}_")
+                else:
+                    cache.delete_prefix(f"shared_raw_month_{req.month_prefix}")
+                    cache.delete_prefix("attendance_")
+                    cache.delete_prefix("cascade_alerts_")
                     try:
                         snap_path = f"cache/dash_{req.month_prefix}.json"
                         if os.path.exists(snap_path):
@@ -439,33 +447,69 @@ async def fetch_district_notification_registry(clean_dist: str, months: int = 3)
         clean_dist.upper()
     ]))[:10]
 
+    from backend.core.cloud_cache import load_compressed_json, save_compressed_json
+    dist_slug = clean_dist.lower().replace(" ", "_")
+    snap_name = f"notif_reg_{dist_slug}_{months}"
+    l2_snap = load_compressed_json(snap_name, max_age_seconds=43200, try_cloud=True)
+    snap_base_start = (l2_snap or {}).get("start_date") if isinstance(l2_snap, dict) else None
+    snap_since_ts = (l2_snap or {}).get("max_created_at") if isinstance(l2_snap, dict) else None
+
     registry = {}
     import json as _json
 
     relational_rows = []
+    max_created_at = snap_since_ts or ""
     try:
-        sql = """
-            SELECT k.patient_id AS notification_id, r.id AS report_id, COALESCE(r.legacy_doc_id, r.id::text) AS doc_id,
-                   r.date_of_reporting, r.fo_name, r.working_place
-            FROM report_kpi_entries k
-            JOIN daily_field_reports r ON k.report_id = r.id
-            WHERE (r.working_place = ANY(%s) OR r.district_id::text = ANY(%s))
-              AND r.date_of_reporting >= %s
-              AND k.category::text IN ('notification_ids', 'notifications')
-            ORDER BY r.date_of_reporting ASC, r.created_at ASC
-        """
-        relational_rows = pg_execute_raw(sql, [target_places, target_places, start_date], fetch=True) or []
+        if isinstance(l2_snap, dict) and isinstance(l2_snap.get("registry"), dict) and snap_base_start == start_date and snap_since_ts:
+            # Incremental delta on top of L2 snapshot: fetches ONLY reports created/edited since snapshot!
+            delta_sql = """
+                SELECT DISTINCT ON (k.patient_id)
+                       k.patient_id AS notification_id,
+                       COALESCE(r.legacy_doc_id, r.id::text) AS doc_id,
+                       r.date_of_reporting,
+                       r.fo_name,
+                       COALESCE(r.last_edited_at, r.created_at)::text AS row_ts
+                FROM report_kpi_entries k
+                JOIN daily_field_reports r ON k.report_id = r.id
+                WHERE (r.working_place = ANY(%s) OR r.district_id::text = ANY(%s))
+                  AND r.date_of_reporting >= %s
+                  AND k.category::text IN ('notification_ids', 'notifications')
+                  AND COALESCE(r.last_edited_at, r.created_at) >= %s::timestamptz
+                ORDER BY k.patient_id, r.date_of_reporting ASC, r.created_at ASC
+            """
+            registry = dict(l2_snap["registry"])
+            relational_rows = pg_execute_raw(delta_sql, [target_places, target_places, start_date, snap_since_ts], fetch=True) or []
+        else:
+            sql = """
+                SELECT DISTINCT ON (k.patient_id)
+                       k.patient_id AS notification_id,
+                       COALESCE(r.legacy_doc_id, r.id::text) AS doc_id,
+                       r.date_of_reporting,
+                       r.fo_name,
+                       COALESCE(r.last_edited_at, r.created_at)::text AS row_ts
+                FROM report_kpi_entries k
+                JOIN daily_field_reports r ON k.report_id = r.id
+                WHERE (r.working_place = ANY(%s) OR r.district_id::text = ANY(%s))
+                  AND r.date_of_reporting >= %s
+                  AND k.category::text IN ('notification_ids', 'notifications')
+                ORDER BY k.patient_id, r.date_of_reporting ASC, r.created_at ASC
+            """
+            relational_rows = pg_execute_raw(sql, [target_places, target_places, start_date], fetch=True) or []
     except Exception as rel_err:
         print(f"[Registry Relational Notice] {rel_err}")
         relational_rows = []
+        registry = {}
 
-    if relational_rows:
+    if relational_rows or registry:
         for row in relational_rows:
             r = dict(row)
             clean_nid = str(r.get("notification_id", "")).strip()
             dt = str(r.get("date_of_reporting", "")).strip()
             fo = str(r.get("fo_name", "")).strip()
             did = str(r.get("doc_id", "")).strip()
+            row_ts = str(r.get("row_ts") or "")
+            if row_ts and row_ts > max_created_at:
+                max_created_at = row_ts
             if clean_nid and len(clean_nid) >= 5:
                 if clean_nid not in registry or dt < registry[clean_nid]["date"]:
                     registry[clean_nid] = {
@@ -473,6 +517,21 @@ async def fetch_district_notification_registry(clean_dist: str, months: int = 3)
                         "fo_name": fo,
                         "doc_id": did
                     }
+        if registry:
+            try:
+                import threading
+                threading.Thread(
+                    target=save_compressed_json,
+                    args=(snap_name, {
+                        "start_date": start_date,
+                        "max_created_at": max_created_at or now.isoformat(),
+                        "registry": registry,
+                    }),
+                    kwargs={"cache_control_seconds": 3600, "upload_cloud": False},
+                    daemon=True,
+                ).start()
+            except Exception:
+                pass
     else:
         # Fallback to active_db / mock store
         docs = []
@@ -2158,17 +2217,33 @@ def compute_cascade_alerts(month: str, district: Optional[str] = "All", fo_name:
         "differentiated_tb_ids": "differentiated_tb", "diff_tb": "differentiated_tb"
     }
 
-    relational_kpis = []
+    tracked_categories = [
+        "notification_ids", "notifications",
+        "hiv_dm_ids", "hiv_dm",
+        "dbt_ids", "dbt",
+        "contact_tracing_ids", "contact_tracing",
+        "sample_tested_ids", "tests",
+        "presumptive_ids", "presumptive",
+        "outcome_assigned_ids", "outcome",
+        "differentiated_tb_ids", "diff_tb",
+    ]
+
+    sql_agg_rows = []
     try:
+        where_parts = [
+            "r.date_of_reporting >= %s",
+            "r.date_of_reporting <= %s",
+            "k.category::text = ANY(%s)",
+            "LENGTH(TRIM(k.patient_id)) >= 5",
+        ]
+        sql_params: List[Any] = [start_date, end_date, tracked_categories]
+
         if fo_name:
-            raw_fo = fo_name.strip()
-            kpi_sql = """
-                SELECT k.patient_id, k.category, r.working_place, r.fo_name, r.date_of_reporting
-                FROM report_kpi_entries k
-                JOIN daily_field_reports r ON k.report_id = r.id
-                WHERE (LOWER(r.fo_name) = LOWER(%s)) AND r.date_of_reporting >= %s AND r.date_of_reporting <= %s
-            """
-            relational_kpis = pg_execute_raw(kpi_sql, [raw_fo, start_date, end_date], fetch=True) or []
+            where_parts.append("LOWER(r.fo_name) = LOWER(%s)")
+            sql_params.append(fo_name.strip())
+            if clean_district != "All":
+                where_parts.append("(LOWER(TRIM(r.working_place)) = LOWER(TRIM(%s)) OR r.district_id::text = %s)")
+                sql_params.extend([clean_district, clean_district])
         elif clean_district != "All":
             alias_dists = [clean_district]
             if "aurangabad" in clean_district.lower():
@@ -2178,247 +2253,423 @@ def compute_cascade_alerts(month: str, district: Optional[str] = "All", fo_name:
             elif "bhojpur" in clean_district.lower():
                 alias_dists.extend(["BHOJPUR", "Bhojpur"])
             alias_dists = list(dict.fromkeys(alias_dists))
-            kpi_sql = """
-                SELECT k.patient_id, k.category, r.working_place, r.fo_name, r.date_of_reporting
+            where_parts.append("(r.working_place = ANY(%s) OR r.district_id::text = ANY(%s))")
+            sql_params.extend([alias_dists, alias_dists])
+
+        if allowed_dist_set:
+            dist_variants = list(allowed_dist_set | {d.title() for d in allowed_dist_set})
+            where_parts.append("LOWER(TRIM(r.working_place)) = ANY(%s)")
+            sql_params.append([d.lower() for d in dist_variants])
+
+        where_sql = " AND ".join(where_parts)
+        cascade_sql = f"""
+            WITH filtered_entries AS (
+                SELECT
+                    TRIM(k.patient_id) AS pid,
+                    k.category::text AS cat,
+                    r.working_place,
+                    r.fo_name,
+                    r.date_of_reporting
                 FROM report_kpi_entries k
                 JOIN daily_field_reports r ON k.report_id = r.id
-                WHERE (r.working_place = ANY(%s) OR r.district_id::text = ANY(%s))
-                  AND r.date_of_reporting >= %s AND r.date_of_reporting <= %s
-            """
-            relational_kpis = pg_execute_raw(kpi_sql, [alias_dists, alias_dists, start_date, end_date], fetch=True) or []
-        else:
-            kpi_sql = """
-                SELECT k.patient_id, k.category, r.working_place, r.fo_name, r.date_of_reporting
-                FROM report_kpi_entries k
-                JOIN daily_field_reports r ON k.report_id = r.id
-                WHERE r.date_of_reporting >= %s AND r.date_of_reporting <= %s
-            """
-            relational_kpis = pg_execute_raw(kpi_sql, [start_date, end_date], fetch=True) or []
+                WHERE {where_sql}
+            ),
+            patient_agg AS (
+                SELECT
+                    pid,
+                    BOOL_OR(cat IN ('notification_ids', 'notifications')) AS notification,
+                    BOOL_OR(cat IN ('hiv_dm_ids', 'hiv_dm')) AS hiv_dm,
+                    BOOL_OR(cat IN ('dbt_ids', 'dbt')) AS dbt,
+                    BOOL_OR(cat IN ('contact_tracing_ids', 'contact_tracing')) AS contact_tracing,
+                    BOOL_OR(cat IN ('sample_tested_ids', 'tests')) AS sample_tested,
+                    BOOL_OR(cat IN ('presumptive_ids', 'presumptive')) AS presumptive,
+                    BOOL_OR(cat IN ('outcome_assigned_ids', 'outcome')) AS outcome,
+                    BOOL_OR(cat IN ('differentiated_tb_ids', 'diff_tb')) AS differentiated_tb,
+                    COALESCE(
+                        MIN(date_of_reporting) FILTER (WHERE cat IN ('notification_ids', 'notifications', 'presumptive_ids', 'presumptive')),
+                        MIN(date_of_reporting)
+                    ) AS first_date,
+                    COALESCE(
+                        (ARRAY_AGG(working_place ORDER BY date_of_reporting ASC) FILTER (WHERE cat IN ('notification_ids', 'notifications', 'presumptive_ids', 'presumptive')))[1],
+                        (ARRAY_AGG(working_place ORDER BY date_of_reporting ASC))[1]
+                    ) AS working_place,
+                    COALESCE(
+                        (ARRAY_AGG(fo_name ORDER BY date_of_reporting ASC) FILTER (WHERE cat IN ('notification_ids', 'notifications', 'presumptive_ids', 'presumptive')))[1],
+                        (ARRAY_AGG(fo_name ORDER BY date_of_reporting ASC))[1]
+                    ) AS fo_name
+                FROM filtered_entries
+                GROUP BY pid
+            ),
+            summary_stats AS (
+                SELECT
+                    COUNT(*) FILTER (WHERE notification) AS total_notified,
+                    COUNT(*) FILTER (WHERE notification AND NOT hiv_dm) AS hiv_pending,
+                    COUNT(*) FILTER (WHERE notification AND NOT dbt) AS dbt_pending,
+                    COUNT(*) FILTER (WHERE notification AND NOT contact_tracing) AS contact_pending,
+                    COUNT(*) FILTER (WHERE notification AND NOT sample_tested) AS udst_pending,
+                    COUNT(*) FILTER (WHERE notification AND NOT differentiated_tb) AS diff_tb_pending,
+                    COUNT(*) FILTER (WHERE NOT notification AND presumptive AND NOT sample_tested) AS presumptive_untested,
+                    COUNT(*) FILTER (WHERE notification AND (
+                        (NOT hiv_dm)::int + (NOT dbt)::int + (NOT contact_tracing)::int + (NOT sample_tested)::int + (NOT differentiated_tb)::int
+                    ) >= 2) AS high_risk_count
+                FROM patient_agg
+            )
+            SELECT 'SUMMARY' AS _rt,
+                   s.total_notified, s.hiv_pending, s.dbt_pending, s.contact_pending,
+                   s.udst_pending, s.diff_tb_pending, s.presumptive_untested, s.high_risk_count,
+                   NULL::text AS pid, NULL::text AS working_place, NULL::text AS fo_name, NULL::date AS first_date,
+                   false AS notification, false AS hiv_dm, false AS dbt, false AS contact_tracing,
+                   false AS sample_tested, false AS presumptive, false AS outcome, false AS differentiated_tb
+            FROM summary_stats s
+            UNION ALL
+            SELECT 'ALERT' AS _rt,
+                   0, 0, 0, 0, 0, 0, 0, 0,
+                   p.pid, p.working_place, p.fo_name, p.first_date,
+                   p.notification, p.hiv_dm, p.dbt, p.contact_tracing,
+                   p.sample_tested, p.presumptive, p.outcome, p.differentiated_tb
+            FROM patient_agg p
+            WHERE (p.notification AND NOT (p.hiv_dm AND p.dbt AND p.contact_tracing AND p.sample_tested AND p.differentiated_tb))
+               OR (NOT p.notification AND p.presumptive AND NOT p.sample_tested)
+        """
+        sql_agg_rows = pg_execute_raw(cascade_sql, sql_params, fetch=True) or []
     except Exception as kpi_err:
         print(f"[Cascade Alerts Relational Notice] {kpi_err}")
-        relational_kpis = []
+        sql_agg_rows = []
 
-    if relational_kpis:
-        for r_entry in relational_kpis:
-            pid_clean = str(r_entry.get("patient_id", "")).strip()
-            cat = r_entry.get("category", "")
-            flag = cat_flag_map.get(cat)
-            if not flag or len(pid_clean) < 5:
-                continue
-            doc_dist = canonicalize_district(r_entry.get("working_place", ""))
-            doc_fo = str(r_entry.get("fo_name", "")).strip()
-            doc_date = str(r_entry.get("date_of_reporting", ""))
+    used_sql_fast_path = bool(sql_agg_rows and isinstance(sql_agg_rows[0], dict) and "_rt" in sql_agg_rows[0])
 
-            if allowed_dist_set and doc_dist.lower() not in allowed_dist_set:
-                continue
-            if clean_district != "All" and doc_dist.lower() != clean_district.lower():
-                continue
-            if clean_fo and doc_fo.lower() != clean_fo:
+    if used_sql_fast_path:
+        today_dt = datetime.now().date()
+        summary = {
+            "total_notified": 0,
+            "hiv_pending": 0,
+            "dbt_pending": 0,
+            "contact_pending": 0,
+            "udst_pending": 0,
+            "diff_tb_pending": 0,
+            "presumptive_untested": 0,
+            "high_risk_count": 0
+        }
+        alert_list = []
+
+        for row in sql_agg_rows:
+            rt = row.get("_rt")
+            if rt == "SUMMARY":
+                summary = {
+                    "total_notified": int(row.get("total_notified") or 0),
+                    "hiv_pending": int(row.get("hiv_pending") or 0),
+                    "dbt_pending": int(row.get("dbt_pending") or 0),
+                    "contact_pending": int(row.get("contact_pending") or 0),
+                    "udst_pending": int(row.get("udst_pending") or 0),
+                    "diff_tb_pending": int(row.get("diff_tb_pending") or 0),
+                    "presumptive_untested": int(row.get("presumptive_untested") or 0),
+                    "high_risk_count": int(row.get("high_risk_count") or 0),
+                }
                 continue
 
-            if pid_clean not in patient_map:
-                patient_map[pid_clean] = {
-                    "id": pid_clean,
+            pid = str(row.get("pid") or "").strip()
+            if len(pid) < 5:
+                continue
+            doc_dist = canonicalize_district(row.get("working_place") or "")
+            doc_fo = str(row.get("fo_name") or "").strip()
+            first_date_raw = row.get("first_date")
+            first_date_str = first_date_raw.strftime("%Y-%m-%d") if hasattr(first_date_raw, "strftime") else str(first_date_raw or "")[:10]
+
+            days_elapsed = 0
+            if first_date_str:
+                try:
+                    days_elapsed = (today_dt - datetime.strptime(first_date_str, "%Y-%m-%d").date()).days
+                except Exception:
+                    pass
+
+            has_notif = bool(row.get("notification"))
+            has_hiv = bool(row.get("hiv_dm"))
+            has_dbt = bool(row.get("dbt"))
+            has_contact = bool(row.get("contact_tracing"))
+            has_udst = bool(row.get("sample_tested"))
+            has_presumptive = bool(row.get("presumptive"))
+            has_outcome = bool(row.get("outcome"))
+            has_diff_tb = bool(row.get("differentiated_tb"))
+
+            if has_notif:
+                missing_actions = []
+                missing_items = []
+                if not has_hiv:
+                    missing_actions.append("HIV & DM Testing Missing")
+                    missing_items.append({"key": "hiv_dm_ids", "label": "HIV & DM", "icon": "🧪", "color": "purple"})
+                if not has_dbt:
+                    missing_actions.append("DBT Bank Seeding Missing")
+                    missing_items.append({"key": "dbt_ids", "label": "DBT Bank", "icon": "💳", "color": "amber"})
+                if not has_diff_tb:
+                    missing_actions.append("Diff TB Care Assessment Missing")
+                    missing_items.append({"key": "differentiated_tb_ids", "label": "Diff TB", "icon": "🩺", "color": "pink"})
+                if not has_contact:
+                    missing_actions.append("Contact Tracing Missing")
+                    missing_items.append({"key": "contact_tracing_ids", "label": "Contact Tracing", "icon": "👥", "color": "blue"})
+                if not has_udst:
+                    missing_actions.append("UDST / Testing Missing")
+                    missing_items.append({"key": "sample_tested_ids", "label": "UDST Testing", "icon": "🔬", "color": "emerald"})
+
+                if missing_actions:
+                    risk_level = "HIGH" if len(missing_actions) >= 2 else "MEDIUM"
+                    alert_list.append({
+                        "id": pid,
+                        "district": doc_dist,
+                        "fo_name": doc_fo,
+                        "notified_date": first_date_str,
+                        "days_elapsed": days_elapsed,
+                        "missing_actions": missing_actions,
+                        "missing_items": missing_items,
+                        "risk_level": risk_level,
+                        "cascade_type": "Notification",
+                        "has_hiv": has_hiv,
+                        "has_dbt": has_dbt,
+                        "has_contact": has_contact,
+                        "has_udst": has_udst,
+                        "has_diff_tb": has_diff_tb,
+                        "has_outcome": has_outcome
+                    })
+            elif has_presumptive and not has_udst:
+                alert_list.append({
+                    "id": pid,
                     "district": doc_dist,
                     "fo_name": doc_fo,
-                    "first_date": doc_date,
-                    "notification": False,
-                    "hiv_dm": False,
-                    "dbt": False,
-                    "contact_tracing": False,
-                    "sample_tested": False,
-                    "presumptive": False,
-                    "outcome": False,
-                    "differentiated_tb": False
-                }
-            patient_map[pid_clean][flag] = True
-            if flag in ["notification", "presumptive"] and (not patient_map[pid_clean]["first_date"] or doc_date < patient_map[pid_clean]["first_date"]):
-                patient_map[pid_clean]["first_date"] = doc_date
-                patient_map[pid_clean]["district"] = doc_dist
-                patient_map[pid_clean]["fo_name"] = doc_fo
+                    "notified_date": first_date_str,
+                    "days_elapsed": days_elapsed,
+                    "missing_actions": ["Presumptive TB Testing Pending"],
+                    "missing_items": [{"key": "sample_tested_ids", "label": "UDST Testing", "icon": "🔬", "color": "emerald"}],
+                    "risk_level": "HIGH" if days_elapsed > 7 else "MEDIUM",
+                    "cascade_type": "Presumptive",
+                    "has_hiv": has_hiv,
+                    "has_dbt": has_dbt,
+                    "has_contact": has_contact,
+                    "has_udst": False,
+                    "has_diff_tb": has_diff_tb,
+                    "has_outcome": has_outcome
+                })
     else:
-        # Fallback to active_db / mock store
-        docs = []
-        if fo_name:
-            raw_fo = fo_name.strip()
-            docs = pg_execute_raw(
-                "SELECT * FROM daily_field_reports WHERE (fo_name = %s OR fo_name = %s) AND date_of_reporting >= %s AND date_of_reporting <= %s",
-                [raw_fo, fo_name, start_date, end_date],
-                fetch=True
-            ) or []
-        elif clean_district != "All":
-            alias_dists = [clean_district]
-            if "aurangabad" in clean_district.lower():
-                alias_dists.extend(["AURANGABAD-BI", "Aurangabad"])
-            elif "champaran" in clean_district.lower():
-                alias_dists.extend(["Purba Champaran", "East Champaran"])
-            elif "bhojpur" in clean_district.lower():
-                alias_dists.extend(["BHOJPUR", "Bhojpur"])
-            alias_dists = list(dict.fromkeys(alias_dists))
+        relational_kpis = sql_agg_rows if sql_agg_rows else []
+        if relational_kpis:
+            for r_entry in relational_kpis:
+                pid_clean = str(r_entry.get("patient_id", "")).strip()
+                cat = r_entry.get("category", "")
+                flag = cat_flag_map.get(cat)
+                if not flag or len(pid_clean) < 5:
+                    continue
+                doc_dist = canonicalize_district(r_entry.get("working_place", ""))
+                doc_fo = str(r_entry.get("fo_name", "")).strip()
+                doc_date = str(r_entry.get("date_of_reporting", ""))
 
-            docs = pg_execute_raw(
-                "SELECT * FROM daily_field_reports WHERE working_place = ANY(%s) AND date_of_reporting >= %s AND date_of_reporting <= %s",
-                [alias_dists, start_date, end_date],
-                fetch=True
-            ) or []
+                if allowed_dist_set and doc_dist.lower() not in allowed_dist_set:
+                    continue
+                if clean_district != "All" and doc_dist.lower() != clean_district.lower():
+                    continue
+                if clean_fo and doc_fo.lower() != clean_fo:
+                    continue
+
+                if pid_clean not in patient_map:
+                    patient_map[pid_clean] = {
+                        "id": pid_clean,
+                        "district": doc_dist,
+                        "fo_name": doc_fo,
+                        "first_date": doc_date,
+                        "notification": False,
+                        "hiv_dm": False,
+                        "dbt": False,
+                        "contact_tracing": False,
+                        "sample_tested": False,
+                        "presumptive": False,
+                        "outcome": False,
+                        "differentiated_tb": False
+                    }
+                patient_map[pid_clean][flag] = True
+                if flag in ["notification", "presumptive"] and (not patient_map[pid_clean]["first_date"] or doc_date < patient_map[pid_clean]["first_date"]):
+                    patient_map[pid_clean]["first_date"] = doc_date
+                    patient_map[pid_clean]["district"] = doc_dist
+                    patient_map[pid_clean]["fo_name"] = doc_fo
         else:
-            docs = pg_execute_raw(
-                "SELECT * FROM daily_field_reports WHERE date_of_reporting >= %s AND date_of_reporting <= %s",
-                [start_date, end_date],
-                fetch=True
-            ) or []
+            # Fallback to active_db / mock store
+            docs = []
+            if fo_name:
+                raw_fo = fo_name.strip()
+                docs = pg_execute_raw(
+                    "SELECT * FROM daily_field_reports WHERE (fo_name = %s OR fo_name = %s) AND date_of_reporting >= %s AND date_of_reporting <= %s",
+                    [raw_fo, fo_name, start_date, end_date],
+                    fetch=True
+                ) or []
+            elif clean_district != "All":
+                alias_dists = [clean_district]
+                if "aurangabad" in clean_district.lower():
+                    alias_dists.extend(["AURANGABAD-BI", "Aurangabad"])
+                elif "champaran" in clean_district.lower():
+                    alias_dists.extend(["Purba Champaran", "East Champaran"])
+                elif "bhojpur" in clean_district.lower():
+                    alias_dists.extend(["BHOJPUR", "Bhojpur"])
+                alias_dists = list(dict.fromkeys(alias_dists))
 
-        for doc in docs:
-            d = doc if isinstance(doc, dict) else (doc.to_dict() if hasattr(doc, "to_dict") else {})
-            doc_dist = canonicalize_district(d.get("working_place", ""))
-            doc_fo = d.get("fo_name", "").strip()
+                docs = pg_execute_raw(
+                    "SELECT * FROM daily_field_reports WHERE working_place = ANY(%s) AND date_of_reporting >= %s AND date_of_reporting <= %s",
+                    [alias_dists, start_date, end_date],
+                    fetch=True
+                ) or []
+            else:
+                docs = pg_execute_raw(
+                    "SELECT * FROM daily_field_reports WHERE date_of_reporting >= %s AND date_of_reporting <= %s",
+                    [start_date, end_date],
+                    fetch=True
+                ) or []
 
-            doc_date = d.get("date_of_reporting", "")
-            
-            if allowed_dist_set and doc_dist.lower() not in allowed_dist_set:
-                continue
-            if clean_district != "All" and doc_dist.lower() != clean_district.lower():
-                continue
-            if clean_fo and doc_fo.lower() != clean_fo:
-                continue
+            for doc in docs:
+                d = doc if isinstance(doc, dict) else (doc.to_dict() if hasattr(doc, "to_dict") else {})
+                doc_dist = canonicalize_district(d.get("working_place", ""))
+                doc_fo = d.get("fo_name", "").strip()
+
+                doc_date = d.get("date_of_reporting", "")
                 
-            for cat_key, flag in [
-                ("notification_ids", "notification"),
-                ("hiv_dm_ids", "hiv_dm"),
-                ("dbt_ids", "dbt"),
-                ("contact_tracing_ids", "contact_tracing"),
-                ("sample_tested_ids", "sample_tested"),
-                ("presumptive_ids", "presumptive"),
-                ("outcome_assigned_ids", "outcome"),
-                ("differentiated_tb_ids", "differentiated_tb")
-            ]:
-                ids = d.get(cat_key, [])
-                if isinstance(ids, str):
-                    try:
-                        ids = _json.loads(ids)
-                    except Exception:
-                        ids = []
-                if isinstance(ids, list):
-                    for pid in ids:
-                        pid_clean = str(pid).strip()
-                        if len(pid_clean) >= 5:
-                            if pid_clean not in patient_map:
-                                patient_map[pid_clean] = {
-                                    "id": pid_clean,
-                                    "district": doc_dist,
-                                    "fo_name": doc_fo,
-                                    "first_date": doc_date,
-                                    "notification": False,
-                                    "hiv_dm": False,
-                                    "dbt": False,
-                                    "contact_tracing": False,
-                                    "sample_tested": False,
-                                    "presumptive": False,
-                                    "outcome": False,
-                                    "differentiated_tb": False
-                                }
-                            patient_map[pid_clean][flag] = True
-                            if flag in ["notification", "presumptive"] and (not patient_map[pid_clean]["first_date"] or doc_date < patient_map[pid_clean]["first_date"]):
-                                patient_map[pid_clean]["first_date"] = doc_date
-                                patient_map[pid_clean]["district"] = doc_dist
-                                patient_map[pid_clean]["fo_name"] = doc_fo
+                if allowed_dist_set and doc_dist.lower() not in allowed_dist_set:
+                    continue
+                if clean_district != "All" and doc_dist.lower() != clean_district.lower():
+                    continue
+                if clean_fo and doc_fo.lower() != clean_fo:
+                    continue
+                    
+                for cat_key, flag in [
+                    ("notification_ids", "notification"),
+                    ("hiv_dm_ids", "hiv_dm"),
+                    ("dbt_ids", "dbt"),
+                    ("contact_tracing_ids", "contact_tracing"),
+                    ("sample_tested_ids", "sample_tested"),
+                    ("presumptive_ids", "presumptive"),
+                    ("outcome_assigned_ids", "outcome"),
+                    ("differentiated_tb_ids", "differentiated_tb")
+                ]:
+                    ids = d.get(cat_key, [])
+                    if isinstance(ids, str):
+                        try:
+                            ids = _json.loads(ids)
+                        except Exception:
+                            ids = []
+                    if isinstance(ids, list):
+                        for pid in ids:
+                            pid_clean = str(pid).strip()
+                            if len(pid_clean) >= 5:
+                                if pid_clean not in patient_map:
+                                    patient_map[pid_clean] = {
+                                        "id": pid_clean,
+                                        "district": doc_dist,
+                                        "fo_name": doc_fo,
+                                        "first_date": doc_date,
+                                        "notification": False,
+                                        "hiv_dm": False,
+                                        "dbt": False,
+                                        "contact_tracing": False,
+                                        "sample_tested": False,
+                                        "presumptive": False,
+                                        "outcome": False,
+                                        "differentiated_tb": False
+                                    }
+                                patient_map[pid_clean][flag] = True
+                                if flag in ["notification", "presumptive"] and (not patient_map[pid_clean]["first_date"] or doc_date < patient_map[pid_clean]["first_date"]):
+                                    patient_map[pid_clean]["first_date"] = doc_date
+                                    patient_map[pid_clean]["district"] = doc_dist
+                                    patient_map[pid_clean]["fo_name"] = doc_fo
 
-    alert_list = []
-    today_dt = datetime.now().date()
-    
-    summary = {
-        "total_notified": 0,
-        "hiv_pending": 0,
-        "dbt_pending": 0,
-        "contact_pending": 0,
-        "udst_pending": 0,
-        "diff_tb_pending": 0,
-        "presumptive_untested": 0,
-        "high_risk_count": 0
-    }
-    
-    for pid, p in patient_map.items():
-        days_elapsed = 0
-        if p["first_date"]:
-            try:
-                p_dt = datetime.strptime(p["first_date"], "%Y-%m-%d").date()
-                days_elapsed = (today_dt - p_dt).days
-            except:
-                pass
+        alert_list = []
+        today_dt = datetime.now().date()
+        
+        summary = {
+            "total_notified": 0,
+            "hiv_pending": 0,
+            "dbt_pending": 0,
+            "contact_pending": 0,
+            "udst_pending": 0,
+            "diff_tb_pending": 0,
+            "presumptive_untested": 0,
+            "high_risk_count": 0
+        }
+        
+        for pid, p in patient_map.items():
+            days_elapsed = 0
+            if p["first_date"]:
+                try:
+                    p_dt = datetime.strptime(p["first_date"], "%Y-%m-%d").date()
+                    days_elapsed = (today_dt - p_dt).days
+                except:
+                    pass
 
-        # 1. Top Priority: TB Notification Follow-Up Cascade
-        if p["notification"]:
-            summary["total_notified"] += 1
-            missing_actions = []
-            missing_items = []
-            
-            if not p["hiv_dm"]:
-                missing_actions.append("HIV & DM Testing Missing")
-                missing_items.append({"key": "hiv_dm_ids", "label": "HIV & DM", "icon": "🧪", "color": "purple"})
-                summary["hiv_pending"] += 1
-            if not p["dbt"]:
-                missing_actions.append("DBT Bank Seeding Missing")
-                missing_items.append({"key": "dbt_ids", "label": "DBT Bank", "icon": "💳", "color": "amber"})
-                summary["dbt_pending"] += 1
-            if not p.get("differentiated_tb"):
-                missing_actions.append("Diff TB Care Assessment Missing")
-                missing_items.append({"key": "differentiated_tb_ids", "label": "Diff TB", "icon": "🩺", "color": "pink"})
-                summary["diff_tb_pending"] += 1
-            if not p["contact_tracing"]:
-                missing_actions.append("Contact Tracing Missing")
-                missing_items.append({"key": "contact_tracing_ids", "label": "Contact Tracing", "icon": "👥", "color": "blue"})
-                summary["contact_pending"] += 1
-            if not p["sample_tested"]:
-                missing_actions.append("UDST / Testing Missing")
-                missing_items.append({"key": "sample_tested_ids", "label": "UDST Testing", "icon": "🔬", "color": "emerald"})
-                summary["udst_pending"] += 1
+            # 1. Top Priority: TB Notification Follow-Up Cascade
+            if p["notification"]:
+                summary["total_notified"] += 1
+                missing_actions = []
+                missing_items = []
                 
-            risk_level = "LOW"
-            if len(missing_actions) >= 2:
-                risk_level = "HIGH"
-                summary["high_risk_count"] += 1
-            elif len(missing_actions) == 1:
-                risk_level = "MEDIUM"
-                
-            if len(missing_actions) > 0:
+                if not p["hiv_dm"]:
+                    missing_actions.append("HIV & DM Testing Missing")
+                    missing_items.append({"key": "hiv_dm_ids", "label": "HIV & DM", "icon": "🧪", "color": "purple"})
+                    summary["hiv_pending"] += 1
+                if not p["dbt"]:
+                    missing_actions.append("DBT Bank Seeding Missing")
+                    missing_items.append({"key": "dbt_ids", "label": "DBT Bank", "icon": "💳", "color": "amber"})
+                    summary["dbt_pending"] += 1
+                if not p.get("differentiated_tb"):
+                    missing_actions.append("Diff TB Care Assessment Missing")
+                    missing_items.append({"key": "differentiated_tb_ids", "label": "Diff TB", "icon": "🩺", "color": "pink"})
+                    summary["diff_tb_pending"] += 1
+                if not p["contact_tracing"]:
+                    missing_actions.append("Contact Tracing Missing")
+                    missing_items.append({"key": "contact_tracing_ids", "label": "Contact Tracing", "icon": "👥", "color": "blue"})
+                    summary["contact_pending"] += 1
+                if not p["sample_tested"]:
+                    missing_actions.append("UDST / Testing Missing")
+                    missing_items.append({"key": "sample_tested_ids", "label": "UDST Testing", "icon": "🔬", "color": "emerald"})
+                    summary["udst_pending"] += 1
+                    
+                risk_level = "LOW"
+                if len(missing_actions) >= 2:
+                    risk_level = "HIGH"
+                    summary["high_risk_count"] += 1
+                elif len(missing_actions) == 1:
+                    risk_level = "MEDIUM"
+                    
+                if len(missing_actions) > 0:
+                    alert_list.append({
+                        "id": pid,
+                        "district": p["district"],
+                        "fo_name": p["fo_name"],
+                        "notified_date": p["first_date"],
+                        "days_elapsed": days_elapsed,
+                        "missing_actions": missing_actions,
+                        "missing_items": missing_items,
+                        "risk_level": risk_level,
+                        "cascade_type": "Notification",
+                        "has_hiv": p["hiv_dm"],
+                        "has_dbt": p["dbt"],
+                        "has_contact": p["contact_tracing"],
+                        "has_udst": p["sample_tested"],
+                        "has_diff_tb": p.get("differentiated_tb", False),
+                        "has_outcome": p["outcome"]
+                    })
+                    
+            # 2. Secondary Priority: Presumptive TB to Testing Cascade
+            elif p["presumptive"] and not p["sample_tested"]:
+                summary["presumptive_untested"] += 1
                 alert_list.append({
                     "id": pid,
                     "district": p["district"],
                     "fo_name": p["fo_name"],
                     "notified_date": p["first_date"],
                     "days_elapsed": days_elapsed,
-                    "missing_actions": missing_actions,
-                    "missing_items": missing_items,
-                    "risk_level": risk_level,
-                    "cascade_type": "Notification",
+                    "missing_actions": ["Presumptive TB Testing Pending"],
+                    "missing_items": [{"key": "sample_tested_ids", "label": "UDST Testing", "icon": "🔬", "color": "emerald"}],
+                    "risk_level": "HIGH" if days_elapsed > 7 else "MEDIUM",
+                    "cascade_type": "Presumptive",
                     "has_hiv": p["hiv_dm"],
                     "has_dbt": p["dbt"],
                     "has_contact": p["contact_tracing"],
-                    "has_udst": p["sample_tested"],
+                    "has_udst": False,
                     "has_diff_tb": p.get("differentiated_tb", False),
                     "has_outcome": p["outcome"]
                 })
-                
-        # 2. Secondary Priority: Presumptive TB to Testing Cascade
-        elif p["presumptive"] and not p["sample_tested"]:
-            summary["presumptive_untested"] += 1
-            alert_list.append({
-                "id": pid,
-                "district": p["district"],
-                "fo_name": p["fo_name"],
-                "notified_date": p["first_date"],
-                "days_elapsed": days_elapsed,
-                "missing_actions": ["Presumptive TB Testing Pending"],
-                "missing_items": [{"key": "sample_tested_ids", "label": "UDST Testing", "icon": "🔬", "color": "emerald"}],
-                "risk_level": "HIGH" if days_elapsed > 7 else "MEDIUM",
-                "cascade_type": "Presumptive",
-                "has_hiv": p["hiv_dm"],
-                "has_dbt": p["dbt"],
-                "has_contact": p["contact_tracing"],
-                "has_udst": False,
-                "has_diff_tb": p.get("differentiated_tb", False),
-                "has_outcome": p["outcome"]
-            })
                 
     # Bulk enrich alert_list with patient_name and phone for 1-Tap dialing by Field Officers
     alert_pids = [str(a["id"]).strip() for a in alert_list if a.get("id")]
@@ -2469,7 +2720,7 @@ async def get_cascade_alerts(month: Optional[str] = None, district: Optional[str
             
         clean_d = canonicalize_district(district) if district else "All"
         clean_fo = fo_name.strip() if fo_name else "all"
-        cache_key = f"cascade_alerts_{month}_{clean_d}_{clean_fo}_{districts or 'all'}"
+        cache_key = f"cascade_alerts_{clean_d}_{month}_{clean_fo}_{districts or 'all'}"
         cached = cache.get(cache_key)
         if cached is not None:
             return cached
@@ -2477,7 +2728,7 @@ async def get_cascade_alerts(month: Optional[str] = None, district: Optional[str
         try:
             data = await asyncio.to_thread(compute_cascade_alerts, month, district, fo_name, districts)
             result = {"success": True, "data": data}
-            cache.set(cache_key, result, ttl=180)
+            cache.set(cache_key, result, ttl=1800)
             return result
         except Exception as fe:
             print(f"Cascade alerts query notice (quota/network): {fe}")
@@ -3494,6 +3745,19 @@ async def get_admin_cohort_compliance_3m(
     except Exception as e:
         logger.error(f"[admin-cohort-3m] Unexpected error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to compute 3-month admin cohort compliance.")
+
+
+@router.get("/api/sync-version")
+def sync_version_endpoint(
+    month: Optional[str] = Query(None, description="Optional YYYY-MM filter"),
+    district: Optional[str] = Query(None, description="Optional district filter"),
+):
+    """
+    Ultra-lightweight (~80 byte) sync revision endpoint so Admin/FO dashboards
+    skip heavy report/KPI fetches when no mutations happened since last sync.
+    """
+    return get_sync_version(month=month, district=district)
+
 
 
 

@@ -40,7 +40,9 @@ BACKUP_ADVISORY_LOCK_ID = 749281
 BACKUP_SEMAPHORE = asyncio.Semaphore(1)
 BACKUP_RETENTION_DAYS = 30
 
-# The 25 Base Tables in Topological FK Dependency Order (Tiers 1 -> 4)
+# The Base Tables in Topological FK Dependency Order (Tiers 1 -> 4)
+# Note: kpi_skeleton_cache is intentionally excluded from backups because it holds ~8 MB of
+# regeneratable Excel template blobs (auto-rebuilt cleanly on demand & cached in Storage CDN).
 BACKUP_TABLES = [
     # Tier 1: Root Parents (0 Foreign Keys)
     "districts",
@@ -49,7 +51,6 @@ BACKUP_TABLES = [
     "pacing_settings",
     "travel_allowance_settings",
     "broadcast_alerts",
-    "kpi_skeleton_cache",
     # Tier 2: Intermediate Parents (Depend solely on Tier 1)
     "staff_directory",
     "admin_permissions",
@@ -190,6 +191,66 @@ def _sync_dump_table_data(table_name: str) -> List[Dict[str, Any]]:
             cur.execute(f'SELECT * FROM "{table_name}" ORDER BY 1 ASC;')
             rows = cur.fetchall()
             return [dict(r) for r in rows] if rows else []
+
+
+def _try_create_backup_via_edge_function(source: str = "automated_daily") -> Optional[Dict[str, Any]]:
+    """
+    Optional egress-saving backup path: invokes deployed Supabase Edge Function
+    so Postgres dump + GZip happen inside Supabase infrastructure (~2-3 MB transfer
+    vs ~26 MB uncompressed query wire transfer). Falls back to direct Postgres on any error.
+    """
+    edge_url = (os.environ.get("BACKUP_EDGE_FUNCTION_URL") or "").strip()
+    cron_secret = (os.environ.get("BACKUP_CRON_SECRET") or "").strip()
+    if not edge_url or not cron_secret:
+        return None
+    try:
+        import httpx
+        with httpx.Client(timeout=120.0) as client:
+            resp = client.post(
+                edge_url,
+                json={"action": "export-backup", "source": source},
+                headers={"X-Backup-Cron-Secret": cron_secret},
+            )
+        if resp.status_code != 200 or not resp.content or resp.content[:2] != b"\x1f\x8b":
+            logger.info("[Backup] Edge function returned status=%s; falling back to Postgres dump.", resp.status_code)
+            return None
+
+        meta_raw = resp.headers.get("X-Backup-Meta") or "{}"
+        meta = json.loads(meta_raw) if meta_raw else {}
+        ist_now = get_ist_now()
+        ist_date_str = str(meta.get("backup_date") or ist_now.strftime("%Y-%m-%d"))
+        ist_time_str = str(meta.get("created_at") or ist_now.strftime("%Y-%m-%d %I:%M:%S %p"))
+        filename = str(meta.get("filename") or f"backup_{ist_date_str}.json.gz")
+        total_records = int(meta.get("total_records") or 0)
+        compressed_size = len(resp.content)
+        uncompressed_kb = float(meta.get("uncompressed_kb") or 0)
+
+        with tempfile.NamedTemporaryFile(suffix=".json.gz", delete=False) as tmp_file:
+            tmp_file.write(resp.content)
+            tmp_path = tmp_file.name
+
+        return {
+            "filename": filename,
+            "temp_path": tmp_path,
+            "metadata": {
+                "backup_date": ist_date_str,
+                "backup_source": source,
+                "total_documents": str(total_records),
+                "total_records": str(total_records),
+                "uncompressed_bytes": str(int(uncompressed_kb * 1024)),
+                "compressed_bytes": str(compressed_size),
+                "created_at_ist": ist_time_str,
+            },
+            "total_records": total_records,
+            "total_documents": total_records,
+            "table_counts": meta.get("table_counts") or {},
+            "size_kb": round(compressed_size / 1024, 2),
+            "uncompressed_kb": uncompressed_kb,
+            "created_at": ist_time_str,
+        }
+    except Exception as exc:
+        logger.warning(f"[Backup] Edge function backup notice ({exc}); falling back to Postgres dump.")
+        return None
 
 
 def _sync_create_database_snapshot(source: str = "automated_daily") -> Dict[str, Any]:
@@ -464,7 +525,9 @@ async def trigger_cron_backup(request: Request):
     try:
         with hold_advisory_lock(BACKUP_ADVISORY_LOCK_ID):
             async with BACKUP_SEMAPHORE:
-                result = await asyncio.to_thread(_sync_create_database_snapshot, source="automated_daily")
+                result = await asyncio.to_thread(_try_create_backup_via_edge_function, source="automated_daily")
+                if not result:
+                    result = await asyncio.to_thread(_sync_create_database_snapshot, source="automated_daily")
                 provider = get_storage_provider()
                 temp_path = result.pop("temp_path")
                 metadata = result.pop("metadata")

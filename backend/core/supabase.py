@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import logging
 import threading
 from contextlib import contextmanager
@@ -7,6 +8,16 @@ from typing import Optional, Dict, Any, List
 from datetime import datetime
 
 logger = logging.getLogger("db")
+_rest_blocked_until: float = 0.0
+
+def _is_rest_quota_blocked() -> bool:
+    return time.time() < _rest_blocked_until
+
+def _trip_rest_quota_breaker(exc: Exception, seconds: int = 900):
+    global _rest_blocked_until
+    msg = str(exc).lower()
+    if "402" in msg or "exceed_egress_quota" in msg or "payment required" in msg:
+        _rest_blocked_until = time.time() + seconds
 
 # Load dotenv if present
 try:
@@ -340,85 +351,87 @@ def pg_query_table(
     offset: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Generic SELECT from Supabase REST, psycopg2, or active_db fallback.
-    filters: dict of {column: value} — all ANDed as equality checks.
-    Returns [] gracefully when no DB connection is available.
+    Generic SELECT using pooled PostgreSQL first (eliminates PostgREST JSON bloat,
+    unpooled auth handshakes, and 402 REST quota errors), falling back to Supabase REST
+    and active_db mock stores.
     """
-    # 1. Supabase REST
-    sb = get_supabase_client()
-    if sb:
-        try:
-            q = sb.table(table).select(columns)
-            for col, val in (filters or {}).items():
-                if val is None:
-                    continue
-                if col == "id" and isinstance(val, str) and not val.isdigit() and table in ("staff_directory", "daily_field_reports"):
-                    if table == "staff_directory":
-                        q = q.or_(f"legacy_doc_id.eq.{val},slug.eq.{val}")
-                    else:
-                        q = q.eq("legacy_doc_id", val)
-                    continue
-                if isinstance(val, (list, tuple)):
-                    q = q.in_(col, list(val))
-                else:
-                    q = q.eq(col, val)
-            if order_by:
-                q = q.order(order_by, desc=order_desc)
-            if limit:
-                if offset:
-                    q = q.range(offset, offset + limit - 1)
-                else:
-                    q = q.limit(limit)
-            elif offset:
-                q = q.range(offset, offset + 1000)
-            res = q.execute()
-            if res.data:
-                return res.data
-        except Exception as e:
-            print(f"[pg_query_table:{table}] Supabase notice: {e}")
-
-    # 2. psycopg2 direct
-    conn = get_postgres_connection()
-    if conn:
-        try:
-            import psycopg2.extras
-            clauses, params = [], []
-            for col, val in (filters or {}).items():
-                if val is None:
-                    continue
-                if col == "id" and isinstance(val, str) and not val.isdigit() and table in ("staff_directory", "daily_field_reports"):
-                    if table == "staff_directory":
-                        clauses.append("(legacy_doc_id = %s OR slug = %s)")
-                        params.extend([val, val])
-                    else:
-                        clauses.append("legacy_doc_id = %s")
-                        params.append(val)
-                    continue
-                if isinstance(val, (list, tuple)):
-                    clauses.append(f"{col} = ANY(%s)")
-                    params.append(list(val))
-                else:
-                    clauses.append(f"{col} = %s")
-                    params.append(val)
-            where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-            order_sql = f" ORDER BY {order_by}{' DESC' if order_desc else ''}" if order_by else ""
-            limit_sql = f" LIMIT {limit}" if limit else ""
-            offset_sql = f" OFFSET {offset}" if offset else ""
-            sql = f"SELECT {columns} FROM {table}{where_sql}{order_sql}{limit_sql}{offset_sql}"
-            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                cur.execute(sql, params)
-                rows = cur.fetchall()
-                if rows:
-                    return [dict(r) for r in rows]
-        except Exception as e:
-            print(f"[pg_query_table:{table} Error] psycopg2 query failed: {e}\nSQL: {sql[:150]}")
-            import traceback
-            traceback.print_exc()
-        finally:
+    # 1. Pooled psycopg2 direct (Zero HTTP overhead, pooled connections)
+    with get_db_connection() as conn:
+        if conn:
+            sql = ""
             try:
-                conn.close()
-            except Exception:
-                pass
+                import psycopg2.extras
+                clauses, params = [], []
+                for col, val in (filters or {}).items():
+                    if val is None:
+                        continue
+                    if col == "id" and isinstance(val, str) and not val.isdigit() and table in ("staff_directory", "daily_field_reports"):
+                        if table == "staff_directory":
+                            clauses.append("(legacy_doc_id = %s OR slug = %s)")
+                            params.extend([val, val])
+                        else:
+                            clauses.append("legacy_doc_id = %s")
+                            params.append(val)
+                        continue
+                    if isinstance(val, (list, tuple)):
+                        clauses.append(f"{col} = ANY(%s)")
+                        params.append(list(val))
+                    else:
+                        clauses.append(f"{col} = %s")
+                        params.append(val)
+                where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+                order_sql = f" ORDER BY {order_by}{' DESC' if order_desc else ''}" if order_by else ""
+                limit_sql = f" LIMIT {limit}" if limit else ""
+                offset_sql = f" OFFSET {offset}" if offset else ""
+                sql = f"SELECT {columns} FROM {table}{where_sql}{order_sql}{limit_sql}{offset_sql}"
+                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                    cur.execute(sql, params)
+                    rows = cur.fetchall()
+                    conn.commit()
+                    if rows:
+                        return [dict(r) for r in rows]
+                    return []
+            except Exception as e:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print(f"[pg_query_table:{table} Error] psycopg2 query failed: {e}\nSQL: {sql[:150]}")
+
+    # 2. Supabase REST fallback (if PostgreSQL pool unavailable and REST not 402-blocked)
+    if not _is_rest_quota_blocked():
+        sb = get_supabase_client()
+        if sb:
+            try:
+                q = sb.table(table).select(columns)
+                for col, val in (filters or {}).items():
+                    if val is None:
+                        continue
+                    if col == "id" and isinstance(val, str) and not val.isdigit() and table in ("staff_directory", "daily_field_reports"):
+                        if table == "staff_directory":
+                            q = q.or_(f"legacy_doc_id.eq.{val},slug.eq.{val}")
+                        else:
+                            q = q.eq("legacy_doc_id", val)
+                        continue
+                    if isinstance(val, (list, tuple)):
+                        q = q.in_(col, list(val))
+                    else:
+                        q = q.eq(col, val)
+                if order_by:
+                    q = q.order(order_by, desc=order_desc)
+                if limit:
+                    if offset:
+                        q = q.range(offset, offset + limit - 1)
+                    else:
+                        q = q.limit(limit)
+                elif offset:
+                    q = q.range(offset, offset + 1000)
+                res = q.execute()
+                if res.data:
+                    return res.data
+            except Exception as e:
+                _trip_rest_quota_breaker(e)
+                print(f"[pg_query_table:{table}] Supabase notice: {e}")
 
     # 3. Active DB / Test Mock fallback
     try:
@@ -523,55 +536,54 @@ def pg_fetch_one(
     filters: Optional[Dict[str, Any]] = None,
     columns: str = "*",
 ) -> Optional[Dict[str, Any]]:
-    """Fetch a single row. Returns None if not found or no DB available."""
-    # 1. Supabase REST
-    sb = get_supabase_client()
-    if sb:
-        try:
-            q = sb.table(table).select(columns)
-            if filters:
-                for col, val in filters.items():
+    """Fetch a single row using pooled PostgreSQL first. Returns None if not found."""
+    # 1. Pooled psycopg2 direct
+    with get_db_connection() as conn:
+        if conn:
+            try:
+                import psycopg2.extras
+                clauses, params = [], []
+                for col, val in (filters or {}).items():
                     if val is None:
                         continue
                     if isinstance(val, (list, tuple)):
-                        q = q.in_(col, list(val))
+                        clauses.append(f"{col} = ANY(%s)")
+                        params.append(list(val))
                     else:
-                        q = q.eq(col, val)
-            res = q.limit(1).execute()
-            if res.data:
-                return res.data[0]
-        except Exception:
-            pass
-
-    # 2. psycopg2 direct
-    conn = get_postgres_connection()
-    if conn:
-        try:
-            import psycopg2.extras
-            clauses, params = [], []
-            for col, val in (filters or {}).items():
-                if val is None:
-                    continue
-                if isinstance(val, (list, tuple)):
-                    clauses.append(f"{col} = ANY(%s)")
-                    params.append(list(val))
-                else:
-                    clauses.append(f"{col} = %s")
-                    params.append(val)
-            where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-            sql = f"SELECT {columns} FROM {table}{where_sql} LIMIT 1"
-            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-                cur.execute(sql, params)
-                row = cur.fetchone()
-                if row:
-                    return dict(row)
-        except Exception:
-            pass
-        finally:
-            try:
-                conn.close()
+                        clauses.append(f"{col} = %s")
+                        params.append(val)
+                where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+                sql = f"SELECT {columns} FROM {table}{where_sql} LIMIT 1"
+                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                    cur.execute(sql, params)
+                    row = cur.fetchone()
+                    conn.commit()
+                    return dict(row) if row else None
             except Exception:
-                pass
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+
+    # 2. Supabase REST fallback
+    if not _is_rest_quota_blocked():
+        sb = get_supabase_client()
+        if sb:
+            try:
+                q = sb.table(table).select(columns)
+                if filters:
+                    for col, val in filters.items():
+                        if val is None:
+                            continue
+                        if isinstance(val, (list, tuple)):
+                            q = q.in_(col, list(val))
+                        else:
+                            q = q.eq(col, val)
+                res = q.limit(1).execute()
+                if res.data:
+                    return res.data[0]
+            except Exception as e:
+                _trip_rest_quota_breaker(e)
 
     # 3. Active DB / Test Mock direct doc check
     try:
@@ -616,9 +628,8 @@ def pg_upsert_row(
     success = False
     db_attempted = False
 
-    # 1. psycopg2 path (used directly if update_columns is specified to enforce exact update whitelist)
-    if update_columns is not None:
-        conn = get_postgres_connection()
+    # 1. Pooled psycopg2 path first (fast, pooled, respects update_columns)
+    with get_db_connection() as conn:
         if conn:
             db_attempted = True
             try:
@@ -634,29 +645,34 @@ def pg_upsert_row(
                 col_str = ", ".join(cols)
                 placeholder_str = ", ".join(["%s"] * len(cols))
                 conflict_str = ""
+                updates = ""
                 if conflict_columns:
-                    target_cols = [c for c in update_columns if c in cols and c not in conflict_columns]
+                    target_cols = (
+                        [c for c in update_columns if c in cols and c not in conflict_columns]
+                        if update_columns is not None
+                        else [c for c in cols if c not in conflict_columns]
+                    )
                     updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in target_cols)
-                    conflict_str = f" ON CONFLICT ({', '.join(conflict_columns)}) DO UPDATE SET {updates}" if updates else f" ON CONFLICT ({', '.join(conflict_columns)}) DO NOTHING"
+                    conflict_str = (
+                        f" ON CONFLICT ({', '.join(conflict_columns)}) DO UPDATE SET {updates}"
+                        if updates
+                        else f" ON CONFLICT ({', '.join(conflict_columns)}) DO NOTHING"
+                    )
                 sql = f"INSERT INTO {table} ({col_str}) VALUES ({placeholder_str}){conflict_str}"
                 with conn.cursor() as cur:
                     cur.execute(sql, vals)
                     rc = cur.rowcount
                 conn.commit()
-                if updates:
-                    success = rc > 0
-                else:
-                    success = True
+                success = (rc > 0) if updates else True
             except Exception as e:
-                logger.error(f"[pg_upsert_row:{table}] psycopg2 error: {e}")
-            finally:
                 try:
-                    conn.close()
+                    conn.rollback()
                 except Exception:
                     pass
+                logger.error(f"[pg_upsert_row:{table}] psycopg2 error: {e}")
 
-    # 2. Supabase REST (standard path if update_columns not specified)
-    if not success and update_columns is None:
+    # 2. Supabase REST fallback (only if Postgres pool unavailable and update_columns not specified)
+    if not success and update_columns is None and not _is_rest_quota_blocked():
         sb = get_supabase_client()
         if sb:
             db_attempted = True
@@ -667,46 +683,8 @@ def pg_upsert_row(
                     sb.table(table).upsert(data).execute()
                 success = True
             except Exception as e:
+                _trip_rest_quota_breaker(e)
                 logger.error(f"[pg_upsert_row:{table}] Supabase REST error: {e}")
-
-    # 3. psycopg2 fallback (if REST not used or failed, and update_columns not specified)
-    if not success and update_columns is None:
-        conn = get_postgres_connection()
-        if conn:
-            db_attempted = True
-            try:
-                import psycopg2.extras
-                cols = list(data.keys())
-                vals = []
-                for c in cols:
-                    v = data[c]
-                    if isinstance(v, (dict, list)):
-                        vals.append(psycopg2.extras.Json(v))
-                    else:
-                        vals.append(v)
-                col_str = ", ".join(cols)
-                placeholder_str = ", ".join(["%s"] * len(cols))
-                conflict_str = ""
-                if conflict_columns:
-                    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in cols if c not in conflict_columns)
-                    conflict_str = f" ON CONFLICT ({', '.join(conflict_columns)}) DO UPDATE SET {updates}" if updates else f" ON CONFLICT ({', '.join(conflict_columns)}) DO NOTHING"
-                sql = f"INSERT INTO {table} ({col_str}) VALUES ({placeholder_str}){conflict_str}"
-                with conn.cursor() as cur:
-                    cur.execute(sql, vals)
-                    rc = cur.rowcount
-                conn.commit()
-                if updates:
-                    success = rc > 0
-                else:
-                    # ON CONFLICT DO NOTHING: rc==0 means row already exists as expected
-                    success = True
-            except Exception as e:
-                logger.error(f"[pg_upsert_row:{table}] psycopg2 error: {e}")
-            finally:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
 
     # 4. Mirror to active_db for test harness & mock resilience
     try:
@@ -749,26 +727,8 @@ def pg_update_row(
     success = False
     db_attempted = False
 
-    # 1. Supabase REST (Primary in production)
-    sb = get_supabase_client()
-    if sb:
-        db_attempted = True
-        try:
-            q = sb.table(table).update(data)
-            for col, val in filters.items():
-                q = q.eq(col, val)
-            res = q.execute()
-            if res.data and len(res.data) > 0:
-                success = True
-            else:
-                logger.warning(f"[pg_update_row:{table}] Supabase REST matched 0 rows for filters: {filters}")
-                success = False
-        except Exception as e:
-            logger.error(f"[pg_update_row:{table}] Supabase REST error: {e}")
-
-    # 2. psycopg2 (Fallback: only if REST not available or failed)
-    if not success:
-        conn = get_postgres_connection()
+    # 1. Pooled psycopg2 (Primary in production)
+    with get_db_connection() as conn:
         if conn:
             db_attempted = True
             try:
@@ -795,12 +755,30 @@ def pg_update_row(
                     logger.warning(f"[pg_update_row:{table}] psycopg2 matched 0 rows for filters: {filters}")
                     success = False
             except Exception as e:
-                logger.error(f"[pg_update_row:{table}] psycopg2 error: {e}")
-            finally:
                 try:
-                    conn.close()
+                    conn.rollback()
                 except Exception:
                     pass
+                logger.error(f"[pg_update_row:{table}] psycopg2 error: {e}")
+
+    # 2. Supabase REST fallback (only if PostgreSQL unavailable and not 402-blocked)
+    if not db_attempted and not _is_rest_quota_blocked():
+        sb = get_supabase_client()
+        if sb:
+            db_attempted = True
+            try:
+                q = sb.table(table).update(data)
+                for col, val in filters.items():
+                    q = q.eq(col, val)
+                res = q.execute()
+                if res.data and len(res.data) > 0:
+                    success = True
+                else:
+                    logger.warning(f"[pg_update_row:{table}] Supabase REST matched 0 rows for filters: {filters}")
+                    success = False
+            except Exception as e:
+                _trip_rest_quota_breaker(e)
+                logger.error(f"[pg_update_row:{table}] Supabase REST error: {e}")
 
     # 3. Mirror to active_db (Test harness & mock resilience)
     try:
@@ -841,26 +819,8 @@ def pg_delete_rows(
     success = False
     db_attempted = False
 
-    # 1. Supabase REST (Primary in production)
-    sb = get_supabase_client()
-    if sb:
-        db_attempted = True
-        try:
-            q = sb.table(table).delete()
-            for col, val in filters.items():
-                q = q.eq(col, val)
-            res = q.execute()
-            if res.data and len(res.data) > 0:
-                success = True
-            else:
-                logger.warning(f"[pg_delete_rows:{table}] Supabase REST matched 0 rows for filters: {filters}")
-                success = False
-        except Exception as e:
-            logger.error(f"[pg_delete_rows:{table}] Supabase REST error: {e}")
-
-    # 2. psycopg2 (Fallback: only if REST not available or failed)
-    if not success:
-        conn = get_postgres_connection()
+    # 1. Pooled psycopg2 (Primary in production)
+    with get_db_connection() as conn:
         if conn:
             db_attempted = True
             try:
@@ -877,12 +837,30 @@ def pg_delete_rows(
                     logger.warning(f"[pg_delete_rows:{table}] psycopg2 matched 0 rows for filters: {filters}")
                     success = False
             except Exception as e:
-                logger.error(f"[pg_delete_rows:{table}] psycopg2 error: {e}")
-            finally:
                 try:
-                    conn.close()
+                    conn.rollback()
                 except Exception:
                     pass
+                logger.error(f"[pg_delete_rows:{table}] psycopg2 error: {e}")
+
+    # 2. Supabase REST fallback
+    if not db_attempted and not _is_rest_quota_blocked():
+        sb = get_supabase_client()
+        if sb:
+            db_attempted = True
+            try:
+                q = sb.table(table).delete()
+                for col, val in filters.items():
+                    q = q.eq(col, val)
+                res = q.execute()
+                if res.data and len(res.data) > 0:
+                    success = True
+                else:
+                    logger.warning(f"[pg_delete_rows:{table}] Supabase REST matched 0 rows for filters: {filters}")
+                    success = False
+            except Exception as e:
+                _trip_rest_quota_breaker(e)
+                logger.error(f"[pg_delete_rows:{table}] Supabase REST error: {e}")
 
     # 3. Mirror to active_db (Test harness & mock resilience)
     try:

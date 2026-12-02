@@ -268,9 +268,13 @@ async def on_app_startup_tasks():
     ensure_database_indexes_exist()
     await init_default_super_admin()
     asyncio.create_task(prune_expired_audit_logs(retention_days=30))
+    from backend.core.realtime_sync import start_realtime_invalidator
+    await start_realtime_invalidator()
 
 @app.on_event("shutdown")
-def on_app_shutdown_tasks():
+async def on_app_shutdown_tasks():
+    from backend.core.realtime_sync import stop_realtime_invalidator
+    await stop_realtime_invalidator()
     close_postgres_pool()
 
 if __name__ == "__main__":
