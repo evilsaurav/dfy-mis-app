@@ -510,21 +510,62 @@ async def trigger_manual_backup(admin: dict = Depends(require_super_admin)):
 # ENDPOINT 3: POST /admin/backup/trigger-cron
 # ============================================================================
 
+def _was_auto_backup_completed_today(filename: str) -> bool:
+    """Return True if automated backup for `filename` already succeeded within the last 20 hours."""
+    try:
+        rows = pg_execute_raw(
+            """
+            SELECT id FROM admin_audit_logs
+            WHERE action_type = 'DATABASE_BACKUP_AUTO'
+              AND details LIKE %s
+              AND occurred_at >= NOW() - INTERVAL '20 hours'
+            LIMIT 1
+            """,
+            [f"%{filename}%"],
+            fetch=True,
+        )
+        return bool(rows)
+    except Exception:
+        return False
+
+
 @router.post("/admin/backup/trigger-cron")
-async def trigger_cron_backup(request: Request):
+async def trigger_cron_backup(request: Request, force: bool = Query(False)):
     """
-    Daily automated backup endpoint invoked by GitHub Actions cron.
+    Daily automated backup endpoint invoked by Supabase pg_cron (primary 12:00 AM IST)
+    and GitHub Actions safety-net cron.
     Authenticated via X-Backup-Cron-Secret header matching BACKUP_CRON_SECRET.
-    Bypasses interactive JWT. Performs daily snapshot and auto-prunes > 30 days.
+    Skips duplicate same-day scheduled runs unless `force=true` to save DB egress.
     """
     token = request.headers.get("X-Backup-Cron-Secret", "")
     expected = os.environ.get("BACKUP_CRON_SECRET", "")
     if not expected or not token or not hmac.compare_digest(token, expected):
         raise HTTPException(status_code=403, detail="Invalid backup cron secret")
 
+    is_forced = bool(force)
+    if not is_forced:
+        try:
+            body_bytes = await request.body()
+            if body_bytes:
+                body_json = json.loads(body_bytes.decode("utf-8"))
+                if isinstance(body_json, dict) and body_json.get("force"):
+                    is_forced = True
+        except Exception:
+            pass
+
     try:
         with hold_advisory_lock(BACKUP_ADVISORY_LOCK_ID):
             async with BACKUP_SEMAPHORE:
+                expected_filename = f"backup_{get_ist_now().strftime('%Y-%m-%d')}.json.gz"
+                if not is_forced and _was_auto_backup_completed_today(expected_filename):
+                    return {
+                        "status": "SKIPPED_ALREADY_BACKED_UP_TODAY",
+                        "details": {
+                            "filename": expected_filename,
+                            "reason": "Automated daily backup already completed within the last 20 hours.",
+                        },
+                    }
+
                 result = await asyncio.to_thread(_try_create_backup_via_edge_function, source="automated_daily")
                 if not result:
                     result = await asyncio.to_thread(_sync_create_database_snapshot, source="automated_daily")

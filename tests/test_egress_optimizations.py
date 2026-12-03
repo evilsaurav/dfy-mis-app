@@ -21,8 +21,16 @@ from backend.core import realtime_sync
 
 def test_backup_cron_midnight_and_skeleton_excluded():
     cron_yml = (ROOT_DIR / ".github" / "workflows" / "daily_backup_cron.yml").read_text(encoding="utf-8")
-    assert "30 18 * * *" in cron_yml
+    assert "47 18 * * *" in cron_yml
+    assert "workflow_dispatch" in cron_yml
+    assert "?force=true" in cron_yml
     assert cron_yml.count("- cron:") == 1
+
+    pg_cron_sql = (ROOT_DIR / "supabase" / "migrations" / "20261203_pg_cron_daily_backup.sql").read_text(encoding="utf-8")
+    assert "27 18 * * *" in pg_cron_sql
+    assert "30 18 * * *" in pg_cron_sql
+    assert "vault.decrypted_secrets" in pg_cron_sql
+    assert "dfy_backup_cron_secret" in pg_cron_sql
 
     from backend.routers.backup import BACKUP_TABLES
     assert "kpi_skeleton_cache" not in BACKUP_TABLES
@@ -431,3 +439,51 @@ async def test_attendance_roster_handles_date_object_inactive_since():
         # Date prior to inactive_since still includes staff historically
         roster_before, _ = await get_attendance_staff_roster("2026-11-25")
         assert "Deactivated Staff" in [r["fo_name"] for r in roster_before]
+
+
+def test_trigger_cron_same_day_idempotency_guard(tmp_path):
+    client = TestClient(main.app)
+    dummy_gz = tmp_path / "dummy.json.gz"
+    dummy_gz.write_bytes(gzip.compress(b"{}"))
+
+    mock_snap = {
+        "filename": "backup_2026-12-03.json.gz",
+        "temp_path": str(dummy_gz),
+        "metadata": {"total_records": "1"},
+        "total_records": 1,
+        "size_kb": 0.1,
+    }
+    mock_provider = MagicMock()
+    async def _noop(*args, **kwargs):
+        return 0
+    mock_provider.upload = MagicMock(side_effect=_noop)
+    mock_provider.prune_older_than = MagicMock(side_effect=_noop)
+
+    from contextlib import nullcontext
+    with patch.dict(os.environ, {"BACKUP_CRON_SECRET": "test_cron_sec"}), \
+         patch("backend.routers.backup.hold_advisory_lock", side_effect=lambda _: nullcontext()), \
+         patch("backend.routers.backup._was_auto_backup_completed_today", return_value=True), \
+         patch("backend.routers.backup._sync_create_database_snapshot") as mock_create:
+        resp = client.post(
+            "/admin/backup/trigger-cron",
+            headers={"X-Backup-Cron-Secret": "test_cron_sec"},
+            json={"source": "github_actions"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "SKIPPED_ALREADY_BACKED_UP_TODAY"
+        mock_create.assert_not_called()
+
+    dummy_gz.write_bytes(gzip.compress(b"{}"))
+    with patch.dict(os.environ, {"BACKUP_CRON_SECRET": "test_cron_sec"}), \
+         patch("backend.routers.backup.hold_advisory_lock", side_effect=lambda _: nullcontext()), \
+         patch("backend.routers.backup._was_auto_backup_completed_today", return_value=True), \
+         patch("backend.routers.backup._try_create_backup_via_edge_function", return_value=None), \
+         patch("backend.routers.backup._sync_create_database_snapshot", return_value=dict(mock_snap)), \
+         patch("backend.routers.backup.get_storage_provider", return_value=mock_provider), \
+         patch("backend.routers.backup.log_admin_activity", side_effect=_noop):
+        resp_forced = client.post(
+            "/admin/backup/trigger-cron?force=true",
+            headers={"X-Backup-Cron-Secret": "test_cron_sec"},
+        )
+        assert resp_forced.status_code == 200
+        assert resp_forced.json()["status"] == "SUCCESS"
