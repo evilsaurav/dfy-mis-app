@@ -77,10 +77,14 @@ async def get_attendance_staff_roster(target_date: str, allowed_dist_set: Option
             raw_dist = d.get("district") or ""
             dist = canonicalize_district(raw_dist)
             fo_name = (d.get("name") or "").strip()
-            doc_id = d.get("id", "")
+            doc_id = str(d.get("id") or "")
 
             is_active = d.get("is_active") is not False and d.get("status") != "inactive"
-            inactive_since = (d.get("inactive_since") or "").strip()[:10]
+            raw_inactive = d.get("inactive_since")
+            if hasattr(raw_inactive, "strftime"):
+                inactive_since = raw_inactive.strftime("%Y-%m-%d")
+            else:
+                inactive_since = str(raw_inactive or "").strip()[:10]
 
             is_inactive = False
             if not is_active:
@@ -126,7 +130,7 @@ async def get_attendance_staff_roster(target_date: str, allowed_dist_set: Option
             clean_d = re.sub(r'[^a-z0-9]', '', dist.lower())
             clean_n = re.sub(r'[^a-z0-9]', '', fo_name.lower())
             exact_key = f"{clean_d}_{clean_n}"
-            doc_id = d.get("id", "")
+            doc_id = str(d.get("id") or "")
             doc_norm_key = re.sub(r'(.)\1+', r'\1', re.sub(r'[^a-z0-9_]', '', doc_id.lower())) if doc_id else ""
 
             if norm_key in inactive_staff_keys or exact_key in inactive_staff_keys:
@@ -135,7 +139,11 @@ async def get_attendance_staff_roster(target_date: str, allowed_dist_set: Option
                 continue
 
             is_active = d.get("is_active") is not False and d.get("status") != "inactive"
-            inactive_since = (d.get("inactive_since") or "").strip()[:10]
+            raw_inactive = d.get("inactive_since")
+            if hasattr(raw_inactive, "strftime"):
+                inactive_since = raw_inactive.strftime("%Y-%m-%d")
+            else:
+                inactive_since = str(raw_inactive or "").strip()[:10]
 
             is_included = False
             if is_active:

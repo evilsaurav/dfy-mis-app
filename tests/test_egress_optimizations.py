@@ -368,3 +368,66 @@ def test_edge_function_fernet_webcrypto_matches_python_cloud_cache():
         )
         decoded = cloud_cache._decode_json_blob(proc.stdout.encode("utf-8"))
         assert decoded == sample
+
+
+def test_pg_query_table_serializes_date_decimal_and_uuid():
+    from datetime import date, datetime
+    from decimal import Decimal
+    from uuid import UUID
+    from backend.core.supabase import _serialize_pg_row
+
+    uid = UUID("12345678-1234-5678-1234-567812345678")
+    row = {
+        "id": 12,
+        "inactive_since": date(2026, 11, 15),
+        "created_at": datetime(2026, 12, 1, 9, 30, 0),
+        "total_km": Decimal("42.50"),
+        "row_uuid": uid,
+        "name": "Test FO",
+    }
+    serialized = _serialize_pg_row(row)
+    assert serialized["inactive_since"] == "2026-11-15"
+    assert isinstance(serialized["inactive_since"], str)
+    assert serialized["created_at"] == "2026-12-01T09:30:00"
+    assert serialized["total_km"] == 42.5
+    assert isinstance(serialized["total_km"], float)
+    assert serialized["row_uuid"] == "12345678-1234-5678-1234-567812345678"
+
+
+@pytest.mark.asyncio
+async def test_attendance_roster_handles_date_object_inactive_since():
+    from datetime import date
+    from backend.routers.attendance import get_attendance_staff_roster
+
+    raw_staff = [
+        {
+            "id": 1,
+            "district": "Gaya",
+            "name": "Active Staff",
+            "is_active": True,
+            "status": "active",
+            "inactive_since": None,
+            "designation": "Field Officer",
+        },
+        {
+            "id": 2,
+            "district": "Gaya",
+            "name": "Deactivated Staff",
+            "is_active": False,
+            "status": "inactive",
+            "inactive_since": date(2026, 12, 1),
+            "designation": "Field Officer",
+        },
+    ]
+
+    cache.clear()
+    with patch("backend.routers.attendance.get_cached_staff_directory_raw", return_value=raw_staff):
+        roster, inactive_keys = await get_attendance_staff_roster("2026-12-03")
+        names = [r["fo_name"] for r in roster]
+        assert "Active Staff" in names
+        assert "Deactivated Staff" not in names
+        assert len(inactive_keys) > 0
+
+        # Date prior to inactive_since still includes staff historically
+        roster_before, _ = await get_attendance_staff_roster("2026-11-25")
+        assert "Deactivated Staff" in [r["fo_name"] for r in roster_before]

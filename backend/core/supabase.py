@@ -5,7 +5,25 @@ import logging
 import threading
 from contextlib import contextmanager
 from typing import Optional, Dict, Any, List
-from datetime import datetime
+from datetime import datetime, date
+from decimal import Decimal
+from uuid import UUID
+
+
+def _serialize_pg_val(val: Any) -> Any:
+    if isinstance(val, (datetime, date)):
+        return val.isoformat()
+    if isinstance(val, Decimal):
+        return float(val)
+    if isinstance(val, UUID):
+        return str(val)
+    if isinstance(val, memoryview):
+        return bytes(val)
+    return val
+
+
+def _serialize_pg_row(row: Any) -> Dict[str, Any]:
+    return {k: _serialize_pg_val(v) for k, v in dict(row).items()}
 
 logger = logging.getLogger("db")
 _rest_blocked_until: float = 0.0
@@ -389,7 +407,7 @@ def pg_query_table(
                     rows = cur.fetchall()
                     conn.commit()
                     if rows:
-                        return [dict(r) for r in rows]
+                        return [_serialize_pg_row(r) for r in rows]
                     return []
             except Exception as e:
                 try:
@@ -558,7 +576,7 @@ def pg_fetch_one(
                     cur.execute(sql, params)
                     row = cur.fetchone()
                     conn.commit()
-                    return dict(row) if row else None
+                    return _serialize_pg_row(row) if row else None
             except Exception:
                 try:
                     conn.rollback()
