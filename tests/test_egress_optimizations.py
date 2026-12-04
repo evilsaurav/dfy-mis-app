@@ -487,3 +487,155 @@ def test_trigger_cron_same_day_idempotency_guard(tmp_path):
         )
         assert resp_forced.status_code == 200
         assert resp_forced.json()["status"] == "SUCCESS"
+
+
+def test_simple_ttl_cache_lru_bounded_eviction():
+    from backend.core.cache import SimpleTTLCache
+
+    bounded = SimpleTTLCache(max_entries=16)
+    for i in range(16):
+        bounded.set(f"k_{i}", i, ttl=60)
+    # Touch 'k_0' so 'k_1' becomes LRU
+    assert bounded.get("k_0") == 0
+    bounded.set("k_16", 16, ttl=60)
+
+    assert len(bounded._cache) == 16
+    assert bounded.get("k_1") is None
+    assert bounded.get("k_0") == 0
+    assert bounded.get("k_16") == 16
+
+
+def test_rbac_audit_does_not_eagerly_import_pandas():
+    import subprocess
+
+    code = (
+        "import sys; "
+        "import backend.routers.rbac_audit; "
+        "assert 'pandas' not in sys.modules, 'pandas loaded at import time'; "
+        "print('LAZY_PANDAS_OK')"
+    )
+    res = subprocess.run([sys.executable, "-c", code], cwd=str(ROOT_DIR), capture_output=True, text=True, check=True)
+    assert "LAZY_PANDAS_OK" in res.stdout
+
+
+def test_database_proxy_is_not_treated_as_mock_env():
+    from backend.core import database, master_ledger
+
+    assert hasattr(database.db, "_mock_return_value") is False
+    assert hasattr(database.db, "_mock_name") is False
+    with patch.object(master_ledger, "db", database.db):
+        assert master_ledger._is_mock_db_env() is False
+    with patch.object(master_ledger, "db", MagicMock()):
+        assert master_ledger._is_mock_db_env() is True
+
+
+def test_touch_monthly_lru_cache_evicts_dash_prefix():
+    from backend.core import master_ledger
+
+    cache.clear()
+    ACTIVE_MONTHLY_CACHE_KEYS.clear()
+    cur_m = get_ist_now().strftime("%Y-%m")
+    cur_key = f"shared_raw_month_{cur_m}"
+
+    cache.set(cur_key, [{"id": "1"}], ttl=600)
+    cache.set(f"dash_{cur_m}_all_superadmin", {"records": []}, ttl=90)
+    master_ledger._touch_monthly_lru_cache(cur_key, cur_op_m=cur_m)
+
+    cache.set("shared_raw_month_2026-10", [{"id": "2"}], ttl=300)
+    cache.set("dash_2026-10_all_superadmin", {"records": []}, ttl=90)
+    master_ledger._touch_monthly_lru_cache("shared_raw_month_2026-10", cur_op_m=cur_m)
+
+    cache.set("shared_raw_month_2026-09", [{"id": "3"}], ttl=300)
+    master_ledger._touch_monthly_lru_cache("shared_raw_month_2026-09", cur_op_m=cur_m)
+
+    assert len(ACTIVE_MONTHLY_CACHE_KEYS) == 2
+    assert cur_key in ACTIVE_MONTHLY_CACHE_KEYS
+    assert "shared_raw_month_2026-10" not in ACTIVE_MONTHLY_CACHE_KEYS
+    assert cache.get("dash_2026-10_all_superadmin") is None
+    assert cache.get(f"dash_{cur_m}_all_superadmin") is not None
+
+
+@pytest.mark.asyncio
+async def test_get_delta_monthly_reports_sql_direct_and_rbac():
+    from datetime import date
+    from backend.core import master_ledger
+
+    cache.clear()
+    ACTIVE_MONTHLY_CACHE_KEYS.clear()
+    captured = {}
+
+    def fake_pg_execute(sql, params=None, fetch=False):
+        captured["sql"] = sql
+        captured["params"] = params
+        return [
+            {
+                "id": 99,
+                "working_place": "Patna",
+                "fo_name": "Ramesh Kumar",
+                "date_of_reporting": date(2026, 12, 3),
+                "_kpi_json": {"notification_ids": ["PAT_101"]},
+                "_fdc_json": [],
+                "_visited_names_json": ["Facility A"],
+            }
+        ]
+
+    with patch.object(master_ledger, "_is_mock_db_env", return_value=False), \
+         patch.object(master_ledger, "pg_execute_raw", side_effect=fake_pg_execute):
+        rows = await master_ledger.get_delta_monthly_reports(
+            "2026-12",
+            "2026-12-01 00:00:00",
+            district_filter={"Patna"},
+        )
+
+    assert rows is not None and len(rows) == 1
+    assert rows[0]["notification_ids"] == ["PAT_101"]
+    assert rows[0]["date_of_reporting"] == "2026-12-03"
+    assert "GREATEST(COALESCE(r.last_edited_at, r.created_at), COALESCE(r.timestamp_completed, r.created_at), r.created_at) > %s" in captured["sql"]
+    assert "LOWER(TRIM(r.working_place)) = ANY(%s)" in captured["sql"]
+    assert cache.get("shared_raw_month_2026-12") is None
+    assert "shared_raw_month_2026-12" not in ACTIVE_MONTHLY_CACHE_KEYS
+
+
+def test_get_deleted_report_ids_since_merges_tombstones_and_audit_logs():
+    from backend.core import master_ledger
+
+    original_tombstones = list(master_ledger.DELETED_REPORTS_TOMBSTONES)
+    master_ledger.DELETED_REPORTS_TOMBSTONES.clear()
+    master_ledger.DELETED_REPORTS_TOMBSTONES.extend([
+        {"doc_id": "tomb_patna_1", "deleted_at": "2026-12-04 10:00:00", "district": "Patna"},
+        {"doc_id": "tomb_gaya_1", "deleted_at": "2026-12-04 10:00:00", "district": "Gaya"},
+    ])
+    try:
+        pg_audit_rows = [
+            {"district_name_snapshot": "Patna", "diff": {"deleted_doc_ids": ["pg_patna_1"]}},
+            {"district_name_snapshot": "Gaya", "diff": {"deleted_doc_ids": ["pg_gaya_1"]}},
+        ]
+        with patch.object(master_ledger, "_is_mock_db_env", return_value=False), \
+             patch.object(master_ledger, "pg_execute_raw", return_value=pg_audit_rows):
+            patna_deleted = master_ledger.get_deleted_report_ids_since(
+                "2026-12-04 09:00:00",
+                allowed_dist_set={"Patna"},
+            )
+            assert patna_deleted == ["tomb_patna_1", "pg_patna_1"]
+    finally:
+        master_ledger.DELETED_REPORTS_TOMBSTONES.clear()
+        master_ledger.DELETED_REPORTS_TOMBSTONES.extend(original_tombstones)
+
+
+def test_init_last_reports_modified_ts_syncs_from_pg():
+    from datetime import datetime, timezone, timedelta
+    from backend.core import master_ledger
+
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    target_dt = datetime(2026, 12, 4, 12, 21, 32, tzinfo=ist_tz)
+    prev_ts = master_ledger.LAST_REPORTS_MODIFIED_TS
+    prev_flag = master_ledger._LAST_MUT_SYNCED_FROM_DB
+    try:
+        with patch.object(master_ledger, "_is_mock_db_env", return_value=False), \
+             patch.object(master_ledger, "pg_execute_raw", return_value=[{"latest_ts": target_dt}]):
+            master_ledger.init_last_reports_modified_ts(force=True)
+            assert master_ledger.get_last_mutation_str() == "2026-12-04 12:21:32"
+    finally:
+        master_ledger.LAST_REPORTS_MODIFIED_TS = prev_ts
+        master_ledger._LAST_MUT_SYNCED_FROM_DB = prev_flag
+

@@ -70,6 +70,27 @@ def parse_to_ist_datetime(raw_ts) -> Optional[datetime]:
     except Exception:
         return None
 
+
+def normalize_timestamp_str(val: Any) -> str:
+    """Normalize a datetime/timestamp/ISO string into a comparable IST YYYY-MM-DD HH:MM:SS string."""
+    if not val:
+        return ""
+    if hasattr(val, "astimezone"):
+        try:
+            val = val.astimezone(IST_TIMEZONE)
+        except Exception:
+            pass
+    elif isinstance(val, str) and ("+" in val or val.endswith("Z")):
+        try:
+            dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+            val = dt.astimezone(IST_TIMEZONE)
+        except Exception:
+            pass
+    if hasattr(val, "isoformat"):
+        val = val.isoformat()
+    return str(val).strip().replace("T", " ")[:19]
+
+
 def format_to_ist_time(raw_ts) -> str:
     """Converts Firestore timestamp, datetime, or ISO string to Indian Standard Time (IST - UTC+5:30) 12-hour format."""
     if not raw_ts:

@@ -55,7 +55,10 @@ from backend.core.master_ledger import (
     get_cached_staff_targets_for_month,
     LAST_REPORTS_MODIFIED_TS,
     DELETED_REPORTS_TOMBSTONES,
+    init_last_reports_modified_ts,
     get_last_mutation_str,
+    get_delta_monthly_reports,
+    get_deleted_report_ids_since,
     upsert_in_memory_report,
     record_report_mutation,
     get_raw_monthly_reports,
@@ -266,6 +269,7 @@ def health_status():
 async def on_app_startup_tasks():
     ensure_district_targets_table_exists()
     ensure_database_indexes_exist()
+    init_last_reports_modified_ts()
     await init_default_super_admin()
     asyncio.create_task(prune_expired_audit_logs(retention_days=30))
     from backend.core.realtime_sync import start_realtime_invalidator

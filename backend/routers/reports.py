@@ -19,13 +19,14 @@ from pydantic import BaseModel
 logger = logging.getLogger(__name__)
 
 from backend.core.database import db, project_id, ENABLE_IN_MEMORY_DERIVATION
-from backend.core.cache import cache
+from backend.core.cache import cache, release_process_memory
 from backend.core.realtime_sync import get_sync_version
 from backend.core.security import get_current_admin, verify_password, get_optional_admin
 from backend.core.helpers import (
     get_ist_now,
     format_to_ist_time,
     parse_to_ist_datetime,
+    normalize_timestamp_str,
     canonicalize_district,
     normalize_staff_key,
     is_officer_name_match,
@@ -48,6 +49,8 @@ from backend.core.master_ledger import (
     get_cached_staff_targets_for_month,
     format_dashboard_record,
     get_last_mutation_str,
+    get_delta_monthly_reports,
+    get_deleted_report_ids_since,
     DELETED_REPORTS_TOMBSTONES,
     record_report_mutation,
     upsert_in_memory_report,
@@ -134,26 +137,7 @@ async def get_directory_endpoint():
     return await get_directory()
 
 
-def normalize_timestamp_str(val: Any) -> str:
-    if not val:
-        return ""
-    ist_tz = timezone(timedelta(hours=5, minutes=30))
-    if hasattr(val, "astimezone"):
-        try:
-            val = val.astimezone(ist_tz)
-        except Exception:
-            pass
-    elif isinstance(val, str) and ("+" in val or val.endswith("Z")):
-        try:
-            dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
-            val = dt.astimezone(ist_tz)
-        except Exception:
-            pass
-    if hasattr(val, "isoformat"):
-        val = val.isoformat()
-    return str(val).strip().replace("T", " ")[:19]
-
-DASHBOARD_DATA_SEMAPHORE = asyncio.Semaphore(2)
+DASHBOARD_DATA_SEMAPHORE = asyncio.Semaphore(1)
 
 @router.post("/admin/dashboard-data")
 async def get_dashboard_data(req: DashboardRequest, admin: dict = Depends(get_current_admin)):
@@ -180,14 +164,10 @@ async def get_dashboard_data(req: DashboardRequest, admin: dict = Depends(get_cu
             # Delta Sync Guard: Check if client has existing valid cache
             if req.since and req.cached_count and not req.force_refresh:
                 since_str = normalize_timestamp_str(req.since)
-                recent_deletions = [
-                    t["doc_id"] for t in DELETED_REPORTS_TOMBSTONES 
-                    if normalize_timestamp_str(t.get("deleted_at", "")) > since_str
-                    and (not allowed_dist_set or not t.get("district") or t.get("district") in allowed_dist_set)
-                ]
+                recent_deletions = get_deleted_report_ids_since(since_str, allowed_dist_set)
 
                 if since_str >= last_mut_str:
-                    # 0 Firestore reads!
+                    # 0 DB reads!
                     return {
                         "status": "success",
                         "mode": "NO_CHANGE",
@@ -196,7 +176,23 @@ async def get_dashboard_data(req: DashboardRequest, admin: dict = Depends(get_cu
                         "deleted_ids": recent_deletions
                     }
 
-                # Mutations occurred since timestamp: Try serving DELTA from in-memory raw reports
+                # 1. SQL-Direct DELTA fetch when full month is not cached in Render RAM
+                delta_raw = await get_delta_monthly_reports(req.month_prefix, req.since, district_filter=allowed_dist_set)
+                if delta_raw is not None:
+                    delta_records = []
+                    for d in delta_raw:
+                        formatted = format_dashboard_record(d, allowed_dist_set)
+                        if formatted:
+                            delta_records.append(formatted)
+                    return {
+                        "status": "success",
+                        "mode": "NO_CHANGE" if not delta_records else "DELTA",
+                        "records": delta_records,
+                        "synced_at": last_mut_str,
+                        "deleted_ids": recent_deletions
+                    }
+
+                # 2. Fallback: Serve DELTA from already-warm in-memory raw reports (or mock DB)
                 raw_docs = await get_raw_monthly_reports(req.month_prefix, force=False, district_filter=allowed_dist_set)
                 if raw_docs is not None:
                     delta_records = []
@@ -265,7 +261,7 @@ async def get_dashboard_data(req: DashboardRequest, admin: dict = Depends(get_cu
                     except Exception:
                         pass
             finally:
-                gc.collect()
+                release_process_memory()
 
             res = {
                 "status": "success",
@@ -274,7 +270,9 @@ async def get_dashboard_data(req: DashboardRequest, admin: dict = Depends(get_cu
                 "synced_at": last_mut_str,
                 "deleted_ids": []
             }
-            cache.set(cache_key, res, ttl=3600) # 1-hour cache
+            cur_op_m = get_ist_now().strftime("%Y-%m")
+            if not req.month_prefix or req.month_prefix >= cur_op_m:
+                cache.set(cache_key, res, ttl=90) # Short 90s burst cache for active month only (client IndexedDB holds FULL)
             return res
         except HTTPException:
             raise

@@ -1,13 +1,28 @@
 import os
+import gc
 import json
 import time
+import ctypes
 import threading
+from collections import OrderedDict
 from typing import Dict, Any, Tuple, Optional, List
 
+
+def release_process_memory() -> None:
+    """Run Python GC and ask glibc (on Linux containers like Render) to release freed arenas."""
+    gc.collect()
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.malloc_trim(0)
+    except Exception:
+        pass
+
+
 class SimpleTTLCache:
-    def __init__(self, default_ttl: int = 300, disk_persist_dir: Optional[str] = None):
-        self._cache: Dict[str, Tuple[float, Any]] = {}
+    def __init__(self, default_ttl: int = 300, disk_persist_dir: Optional[str] = None, max_entries: int = 128):
+        self._cache: "OrderedDict[str, Tuple[float, Any]]" = OrderedDict()
         self.default_ttl = default_ttl
+        self.max_entries = max(16, int(max_entries or 128))
         self._disk_dir = disk_persist_dir or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "cache")
         self._disk_path = os.path.join(self._disk_dir, "l2_persistent_cache.json")
         self._lock = threading.Lock()
@@ -79,6 +94,7 @@ class SimpleTTLCache:
             if key in self._cache:
                 exp, val = self._cache[key]
                 if time.time() < exp:
+                    self._cache.move_to_end(key)
                     return val
                 else:
                     del self._cache[key]
@@ -86,8 +102,17 @@ class SimpleTTLCache:
 
     def set(self, key: str, val: Any, ttl: Optional[int] = None, persist: bool = False):
         t = ttl if ttl is not None else self.default_ttl
+        now = time.time()
         with self._lock:
-            self._cache[key] = (time.time() + t, val)
+            if key in self._cache:
+                self._cache.move_to_end(key)
+            self._cache[key] = (now + t, val)
+            if len(self._cache) > self.max_entries:
+                expired = [k for k, (exp, _) in self._cache.items() if exp <= now]
+                for ek in expired:
+                    del self._cache[ek]
+                while len(self._cache) > self.max_entries:
+                    self._cache.popitem(last=False)
         # Disk flush disabled to eliminate disk I/O on ephemeral instances
         # if persist or any(key.startswith(p) for p in ["staff_directory", "staff_targets", "dist_notif_registry_"]):
         #     try:

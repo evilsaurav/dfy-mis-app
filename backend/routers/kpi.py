@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks
 from fastapi.responses import StreamingResponse, FileResponse
 
 from backend.core.database import db
-from backend.core.cache import cache
+from backend.core.cache import cache, release_process_memory
 from backend.core.security import get_current_admin, export_rate_limiter
 from backend.core.helpers import (
     get_ist_now,
@@ -239,11 +239,6 @@ def generate_district_kpi_bytes(
 
     if skeleton_bytes is None:
         skeleton_bytes = load_blob_bytes(cloud_blob_key, max_age_seconds=604800, try_cloud=True)
-        if skeleton_bytes is not None:
-            try:
-                cache.set(skeleton_cache_key, skeleton_bytes, ttl=86400)
-            except Exception as e:
-                logger.warning(f"Notice setting in-memory cache for {skeleton_cache_key}: {e}")
 
     if skeleton_bytes is None:
         try:
@@ -261,11 +256,7 @@ def generate_district_kpi_bytes(
         if db_rows and db_rows[0].get("skeleton_bytes"):
             raw_b = db_rows[0]["skeleton_bytes"]
             skeleton_bytes = bytes(raw_b) if isinstance(raw_b, (bytes, memoryview)) else raw_b
-            try:
-                save_blob_bytes(cloud_blob_key, skeleton_bytes, cache_control_seconds=604800, upload_cloud=True)
-                cache.set(skeleton_cache_key, skeleton_bytes, ttl=86400)
-            except Exception as e:
-                logger.warning(f"Notice setting in-memory cache for {skeleton_cache_key}: {e}")
+            save_blob_bytes(cloud_blob_key, skeleton_bytes, cache_control_seconds=604800, upload_cloud=True)
         else:
             try:
                 skeleton_bytes = build_district_skeleton_bytes(district, staff_names)
@@ -289,11 +280,14 @@ def generate_district_kpi_bytes(
                     detail=f"Database insert failure persisting to kpi_skeleton_cache for {district}: {str(e)}"
                 )
 
-            try:
-                save_blob_bytes(cloud_blob_key, skeleton_bytes, cache_control_seconds=604800, upload_cloud=True)
-                cache.set(skeleton_cache_key, skeleton_bytes, ttl=86400)
-            except Exception as e:
-                logger.warning(f"Notice setting in-memory cache for {skeleton_cache_key}: {e}")
+            save_blob_bytes(cloud_blob_key, skeleton_bytes, cache_control_seconds=604800, upload_cloud=True)
+
+    if skeleton_bytes is not None:
+        try:
+            # Keep short 120s RAM TTL for back-to-back sequential ZIP queues; L2/CDN holds 7-day copy
+            cache.set(skeleton_cache_key, skeleton_bytes, ttl=120)
+        except Exception as e:
+            logger.warning(f"Notice setting in-memory cache for {skeleton_cache_key}: {e}")
 
     # 4. Load resolved skeleton bytes into workbook
     wb = None
@@ -725,7 +719,7 @@ def generate_district_kpi_bytes(
             except Exception:
                 pass
             del wb
-        gc.collect()
+        release_process_memory()
 
 async def generate_district_kpi_bytes_async(district: str, month_prefix: Optional[str] = None) -> Optional[bytes]:
     main_mod = sys.modules.get("main")
@@ -973,8 +967,8 @@ async def download_medicine_consumption(
             headers = {
                 'Content-Disposition': f'attachment; filename="Medicine_Consumption_{safe_dist}_{target_month}.xlsx"'
             }
-            import gc
-            gc.collect()
+            del wb
+            release_process_memory()
             
             actor_name = admin.get("name") or admin.get("username", "Admin")
             actor_id = admin.get("user_id") or admin.get("username", "admin")

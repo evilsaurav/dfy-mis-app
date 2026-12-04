@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { downloadOrShareCanvas } from '../canvasShare';
 import { feedCategoriesConfig, formatAuditTimestamp, TOP_PERFORMER_MESSAGES, canonicalizeDistrict, isOfficerNameMatch } from '../utils/districtHelpers';
 import { getPreviousMonth } from '../utils/operationalMonth';
-import { setCachedDashboardData } from '../adminCache';
+import { getCachedDashboardData, setCachedDashboardData } from '../adminCache';
 import { useAdminTA } from './useAdminTA';
 
 export function useAdminModals({
@@ -100,6 +100,22 @@ export function useAdminModals({
   setPassword
 }) {
   const isSuperAdmin = currentUser?.role === 'SUPER_ADMIN';
+
+  const persistLocalDashboardCache = useCallback(async (nextList) => {
+    if (!Array.isArray(nextList)) return;
+    try {
+      const cacheKey = `dfy_dash_cache_${month}_${currentUser?.user_id || 'guest'}`;
+      const existing = await getCachedDashboardData(cacheKey).catch(() => null);
+      const istFallback = new Date(Date.now() + 330 * 60000).toISOString().replace('T', ' ').substring(0, 19);
+      await setCachedDashboardData(cacheKey, {
+        synced_at: existing?.synced_at || istFallback,
+        cached_at: Date.now(),
+        records: nextList
+      });
+    } catch (storageErr) {
+      console.warn("IndexedDB local patch notice:", storageErr);
+    }
+  }, [month, currentUser?.user_id]);
 
   // 1. Security Settings
   const [showSecurityModal, setShowSecurityModal] = useState(false);
@@ -1146,7 +1162,7 @@ export function useAdminModals({
         setFeedSuccess(`✓ Saved successfully for ${feedFoName} on ${feedDate}!`);
         setFeedCategoryInputs({});
         setFeedRemarks('');
-        if (typeof fetchData === 'function') fetchData(true);
+        if (typeof fetchData === 'function') fetchData(false);
         if (showToast) showToast("✓ Admin feed saved successfully!", "success");
       } else {
         const data = await res.json();
@@ -1438,7 +1454,7 @@ export function useAdminModals({
         await Promise.all([
           fetchDuplicateScan(true),
           fetchDuplicateAudit(),
-          typeof fetchData === 'function' ? fetchData(true) : Promise.resolve()
+          typeof fetchData === 'function' ? fetchData(false) : Promise.resolve()
         ]);
       } else {
         if (showToast) showToast(data.detail || "Failed to repair duplicates.", "error");
@@ -1697,7 +1713,7 @@ export function useAdminModals({
       if (res.ok) {
         setAdminEditModal(null);
         if (showToast) showToast("✓ Patient ID updated successfully!", "success");
-        if (typeof fetchData === 'function') fetchData(true);
+        if (typeof fetchData === 'function') fetchData(false);
       } else {
         const data = await res.json();
         setAdminEditModal(prev => ({ ...prev, error: data.detail || "Failed to update ID", loading: false }));
@@ -1727,22 +1743,7 @@ export function useAdminModals({
               const matchDate = (r.date_of_reporting || r.date) === date;
               return !(matchFo && matchDist && matchDate);
             });
-            try {
-              const cacheKey = `dfy_dash_cache_${month}_${currentUser?.user_id || 'guest'}`;
-              const fallbackStamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
-              localStorage.setItem(cacheKey, JSON.stringify({
-                synced_at: fallbackStamp,
-                records: nextList
-              }));
-              if (typeof setCachedDashboardData === 'function') {
-                setCachedDashboardData(cacheKey, {
-                  synced_at: fallbackStamp,
-                  records: nextList
-                }).catch(() => {});
-              }
-            } catch (storageErr) {
-              console.warn("Storage sync failed after report deletion:", storageErr);
-            }
+            persistLocalDashboardCache(nextList);
             return nextList;
           });
         }
@@ -1831,22 +1832,27 @@ export function useAdminModals({
       });
       if (res.ok) {
         if (typeof setRawRecords === 'function') {
-          setRawRecords(prev => prev.map(r => {
-            const matchFo = (r.fo_name || '').trim().toLowerCase() === fo_name.trim().toLowerCase();
-            const matchDist = canonicalizeDistrict(r.working_place || '') === canonicalizeDistrict(district);
-            const matchDate = (r.date_of_reporting || r.date) === date;
-            if (matchFo && matchDist && matchDate) {
-              return {
-                ...r,
-                morning_km: Number(morning_km) || 0,
-                evening_km: Number(evening_km) || 0,
-                travel_expenses: Number(travel_expenses) || 0,
-                visited_names: cleanVisited,
-                remark: remark || ''
-              };
-            }
-            return r;
-          }));
+          setRawRecords(prev => {
+            const nextList = (prev || []).map(r => {
+              const matchFo = (r.fo_name || '').trim().toLowerCase() === fo_name.trim().toLowerCase();
+              const matchDist = canonicalizeDistrict(r.working_place || '') === canonicalizeDistrict(district);
+              const matchDate = (r.date_of_reporting || r.date) === date;
+              if (matchFo && matchDist && matchDate) {
+                return {
+                  ...r,
+                  ...category_ids,
+                  morning_km: Number(morning_km) || 0,
+                  evening_km: Number(evening_km) || 0,
+                  travel_expenses: Number(travel_expenses) || 0,
+                  visited_names: cleanVisited,
+                  remark: remark || ''
+                };
+              }
+              return r;
+            });
+            persistLocalDashboardCache(nextList);
+            return nextList;
+          });
         }
         setEditDayModal(null);
         if (showToast) showToast(`✓ Report for ${fo_name} updated!`, "success");

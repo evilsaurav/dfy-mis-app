@@ -14,7 +14,7 @@ from collections import defaultdict
 from pydantic import BaseModel
 
 from backend.core.database import db, ENABLE_IN_MEMORY_DERIVATION
-from backend.core.cache import cache
+from backend.core.cache import cache, release_process_memory
 from backend.core.security import get_current_admin
 from backend.core.helpers import (
     get_ist_now,
@@ -1221,8 +1221,9 @@ async def export_staff_attendance(
             output = io.BytesIO()
             wb.save(output)
             content_bytes = output.getvalue()
+            wb.close()
             del wb
-            gc.collect()
+            release_process_memory()
 
             if district and district.strip() and district.strip().lower() != "all":
                 c_fn_dist = canonicalize_district(district.strip())

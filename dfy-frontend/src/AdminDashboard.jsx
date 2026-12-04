@@ -628,8 +628,7 @@ export default function AdminDashboard() {
             });
           }
           const updated = Array.from(map.values());
-          const fallbackStamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
-          const syncStamp = data.synced_at || fallbackStamp;
+          const syncStamp = data.synced_at || new Date(Date.now() + 330 * 60000).toISOString().replace('T', ' ').substring(0, 19);
           if (updated.length > 0) {
             try {
               setCachedDashboardData(cacheKey, {
@@ -643,15 +642,13 @@ export default function AdminDashboard() {
           }
           return updated;
         });
-        const fallbackStamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
-        const syncStamp = data.synced_at || fallbackStamp;
+        const syncStamp = data.synced_at || new Date(Date.now() + 330 * 60000).toISOString().replace('T', ' ').substring(0, 19);
         setLastSyncedTime(syncStamp);
         setSyncStatus('LIVE');
       } else {
         const newRecords = Array.isArray(data.records) ? data.records : [];
         setRawRecords(newRecords);
-        const fallbackStamp = new Date().toISOString().replace('T', ' ').substring(0, 19);
-        const syncStamp = data.synced_at || fallbackStamp;
+        const syncStamp = data.synced_at || new Date(Date.now() + 330 * 60000).toISOString().replace('T', ' ').substring(0, 19);
         setLastSyncedTime(syncStamp);
         setSyncStatus('LIVE');
         if (newRecords.length > 0) {

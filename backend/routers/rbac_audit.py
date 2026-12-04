@@ -6,10 +6,9 @@ from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, HTTPException, Depends, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-import pandas as pd
 
 from backend.core.database import db
-from backend.core.cache import cache
+from backend.core.cache import cache, release_process_memory
 from backend.core.supabase import (
     fetch_admin_user,
     update_admin_user_login_info,
@@ -712,14 +711,18 @@ async def export_audit_logs(
                 "Device": client_dev
             })
             
+        import pandas as pd  # lazy import avoids ~60MB pandas/numpy startup RAM on Render
         df = pd.DataFrame(rows)
         output = io.BytesIO()
-        with pd.ExcelWriter(output, engine='openpyxl') as writer:
-            df.to_excel(writer, index=False, sheet_name="Admin Audit Trail")
-            ws = writer.sheets["Admin Audit Trail"]
-            style_excel_worksheet(ws, header_fill_color="1E293B")
-            
-        output.seek(0)
+        try:
+            with pd.ExcelWriter(output, engine='openpyxl') as writer:
+                df.to_excel(writer, index=False, sheet_name="Admin Audit Trail")
+                ws = writer.sheets["Admin Audit Trail"]
+                style_excel_worksheet(ws, header_fill_color="1E293B")
+            output.seek(0)
+        finally:
+            del df
+            release_process_memory()
         filename = f"DFY_Admin_Audit_Trail_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
         return StreamingResponse(
             output,

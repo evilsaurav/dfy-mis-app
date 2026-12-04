@@ -1718,7 +1718,12 @@ async def admin_delete_day_report(
             user_name=admin_user,
             user_id=admin_id,
             role=admin_role,
-            diff={"date": clean_date, "deleted_docs": len(matching_docs), "total_ids": total_deleted_ids}
+            diff={
+                "date": clean_date,
+                "deleted_docs": len(matching_docs),
+                "total_ids": total_deleted_ids,
+                "deleted_doc_ids": [str(r.get("id", "")) for r in matching_docs if r.get("id")],
+            }
         )
 
         return {

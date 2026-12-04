@@ -87,6 +87,21 @@ async function runTests() {
   assert.ok(appSrc.includes('saveFoCascadeCache(') && appSrc.includes('getFoCascadeCache('), 'App.jsx must use FO cascade cache');
   assert.ok(appSrc.includes('fetchFoCascadeAlerts(formData.working_place, formData.fo_name, true)'), 'Manual refresh and post-submit must pass force=true');
 
+  // 4. Zero-OOM & True +1 Delta Sync invariants in useAdminModals.js & AdminDashboard.jsx
+  const modalsSrc = fs.readFileSync(path.join(ROOT_DIR, 'dfy-frontend/src/hooks/useAdminModals.js'), 'utf8');
+  assert.ok(modalsSrc.includes('setCachedDashboardData'), 'useAdminModals.js must import setCachedDashboardData');
+  assert.ok(modalsSrc.includes('const persistLocalDashboardCache ='), 'useAdminModals.js must define persistLocalDashboardCache');
+  assert.ok(modalsSrc.includes('...category_ids'), 'Edit-day optimistic patch must merge updated category_ids');
+  assert.ok(
+    (modalsSrc.match(/persistLocalDashboardCache\(/g) || []).length >= 2,
+    'Delete-day and Edit-day must persist patched IndexedDB cache'
+  );
+  const fetchTrueMatches = modalsSrc.match(/fetchData\(true\)/g) || [];
+  assert.equal(fetchTrueMatches.length, 1, 'Only handleExecuteRestore may call full-wipe fetchData(true)');
+  assert.ok(modalsSrc.includes('fetchData(false)'), 'useAdminModals must invoke incremental DELTA fetchData(false)');
+
+  assert.ok(adminSrc.includes('330 * 60000'), 'AdminDashboard.jsx fallback syncStamp must use IST offset (+05:30) rather than raw UTC');
+
   console.log('ALL_FRONTEND_EGRESS_TESTS_PASSED');
 }
 

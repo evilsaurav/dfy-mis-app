@@ -7,13 +7,14 @@ import calendar
 from datetime import datetime, timedelta, timezone, date
 from typing import Optional, Dict, Any, List, Set
 
-from backend.core.cache import cache, ACTIVE_MONTHLY_CACHE_KEYS
+from backend.core.cache import cache, ACTIVE_MONTHLY_CACHE_KEYS, release_process_memory
 from backend.core.cloud_cache import load_compressed_json, save_compressed_json, invalidate_local_snapshot
 from backend.core.database import db
 from backend.core.helpers import (
     get_ist_now,
     format_to_ist_time,
     parse_to_ist_datetime,
+    normalize_timestamp_str,
     canonicalize_district,
     canonicalize_fo_name,
     get_previous_month,
@@ -36,14 +37,7 @@ async def get_cached_staff_directory_raw(force_refresh: bool = False) -> List[di
             if asyncio.iscoroutine(res):
                 return await res
             return res
-    is_mock = (
-        hasattr(db, "mock_calls") 
-        or hasattr(db, "_mock_return_value") 
-        or type(db).__name__ in ["Mock", "MagicMock", "MockFirestore"]
-        or hasattr(db, "store")
-        or hasattr(getattr(db, "collection", None), "mock_calls")
-        or type(getattr(db, "collection", None)).__name__ in ["Mock", "MagicMock"]
-    )
+    is_mock = _is_mock_db_env()
 
     if not force_refresh and not is_mock:
         cached = cache.get(STAFF_CACHE_KEY_RAW)
@@ -129,14 +123,7 @@ async def get_cached_staff_targets_for_month(month: str) -> List[dict]:
             if asyncio.iscoroutine(res):
                 return await res
             return res
-    is_mock = (
-        hasattr(db, "mock_calls") 
-        or hasattr(db, "_mock_return_value") 
-        or type(db).__name__ in ["Mock", "MagicMock", "MockFirestore"]
-        or hasattr(db, "store")
-        or hasattr(getattr(db, "collection", None), "mock_calls")
-        or type(getattr(db, "collection", None)).__name__ in ["Mock", "MagicMock"]
-    )
+    is_mock = _is_mock_db_env()
     clean_month = month.strip() if month else get_ist_now().strftime("%Y-%m")
     cache_key = f"staff_targets_raw_{clean_month}"
     if not is_mock:
@@ -218,9 +205,67 @@ async def get_cached_staff_targets_for_month(month: str) -> List[dict]:
 
 
 LAST_REPORTS_MODIFIED_TS: float = time.time()
+_LAST_MUT_SYNCED_FROM_DB: bool = False
 DELETED_REPORTS_TOMBSTONES: List[Dict[str, Any]] = []
 
+
+def _is_mock_db_env() -> bool:
+    import sys
+    main_mod = sys.modules.get("main")
+    candidates = [db]
+    if main_mod is not None and hasattr(main_mod, "db"):
+        candidates.append(getattr(main_mod, "db"))
+    for obj in candidates:
+        if obj is None or type(obj).__name__ == "_DatabaseProxy":
+            continue
+        if (
+            hasattr(obj, "mock_calls")
+            or hasattr(obj, "_mock_return_value")
+            or type(obj).__name__ in ["Mock", "MagicMock", "NonCallableMock", "MockFirestore"]
+            or hasattr(obj, "store")
+            or hasattr(getattr(obj, "collection", None), "mock_calls")
+            or type(getattr(obj, "collection", None)).__name__ in ["Mock", "MagicMock"]
+        ):
+            return True
+    return False
+
+
+def init_last_reports_modified_ts(force: bool = False) -> float:
+    """
+    Sync LAST_REPORTS_MODIFIED_TS with actual Postgres latest mutation timestamp
+    so Render restarts do not force returning IndexedDB admins into full reloads.
+    """
+    global LAST_REPORTS_MODIFIED_TS, _LAST_MUT_SYNCED_FROM_DB
+    import sys
+    if not force and (_LAST_MUT_SYNCED_FROM_DB or _is_mock_db_env() or "pytest" in sys.modules):
+        return LAST_REPORTS_MODIFIED_TS
+    try:
+        rows = pg_execute_raw(
+            """
+            SELECT MAX(GREATEST(
+                COALESCE(last_edited_at, created_at),
+                COALESCE(timestamp_completed, created_at),
+                created_at
+            )) AS latest_ts
+            FROM daily_field_reports
+            """,
+            fetch=True,
+        )
+        if rows and rows[0].get("latest_ts") is not None:
+            latest = rows[0]["latest_ts"]
+            if isinstance(latest, str):
+                latest = parse_to_ist_datetime(latest)
+            if hasattr(latest, "timestamp"):
+                LAST_REPORTS_MODIFIED_TS = float(latest.timestamp())
+                _LAST_MUT_SYNCED_FROM_DB = True
+    except Exception as exc:
+        print(f"[Mutation Sync Init Notice] {exc}")
+    return LAST_REPORTS_MODIFIED_TS
+
+
 def get_last_mutation_str() -> str:
+    if not _LAST_MUT_SYNCED_FROM_DB:
+        init_last_reports_modified_ts()
     dt = datetime.fromtimestamp(LAST_REPORTS_MODIFIED_TS, timezone(timedelta(hours=5, minutes=30)))
     return dt.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -305,8 +350,9 @@ def record_report_mutation(
     old_district: str = "",
     report_data: Optional[Dict[str, Any]] = None
 ):
-    global LAST_REPORTS_MODIFIED_TS
+    global LAST_REPORTS_MODIFIED_TS, _LAST_MUT_SYNCED_FROM_DB
     LAST_REPORTS_MODIFIED_TS = time.time()
+    _LAST_MUT_SYNCED_FROM_DB = True
     try:
         clean_dist = canonicalize_district(district) if district else ""
         clean_old_dist = canonicalize_district(old_district) if old_district else ""
@@ -408,7 +454,7 @@ def record_report_mutation(
         print(f"[Mutation Tracking Notice] Non-fatal cache tracking issue: {e}")
 
 def _touch_monthly_lru_cache(full_cache_key: str, cur_op_m: Optional[str] = None) -> None:
-    """Promote accessed month in LRU while keeping bound <= 2 and pinning active operational month."""
+    """Promote accessed month in LRU while keeping bound <= 2, evicting matching dash_ caches, and freeing memory."""
     if full_cache_key in ACTIVE_MONTHLY_CACHE_KEYS:
         ACTIVE_MONTHLY_CACHE_KEYS.remove(full_cache_key)
     ACTIVE_MONTHLY_CACHE_KEYS.append(full_cache_key)
@@ -419,9 +465,242 @@ def _touch_monthly_lru_cache(full_cache_key: str, cur_op_m: Optional[str] = None
         if ACTIVE_MONTHLY_CACHE_KEYS[0] == cur_active_key and len(ACTIVE_MONTHLY_CACHE_KEYS) > 1:
             evict_idx = 1
         evicted_key = ACTIVE_MONTHLY_CACHE_KEYS.pop(evict_idx)
+        evicted_month = evicted_key.replace("shared_raw_month_", "")
         cache.delete(evicted_key)
         cache.delete_prefix(f"{evicted_key}_")
-        gc.collect()
+        if evicted_month:
+            cache.delete_prefix(f"dash_{evicted_month}_")
+        release_process_memory()
+
+
+def _build_hydrated_reports_sql(where_clause: str) -> str:
+    return f"""
+        WITH target_reports AS (
+            SELECT
+                r.id, r.legacy_doc_id, r.fo_name, r.working_place, r.date_of_reporting,
+                r.timestamp_completed, r.created_at, r.submitted_morning_time,
+                r.morning_submission_label, r.is_next_day_submission,
+                r.total_km, r.morning_km, r.evening_km,
+                r.remark, r.admin_remark, r.admin_remark_by,
+                r.submission_count, r.is_override_used, r.last_edited_at
+            FROM daily_field_reports r
+            {where_clause}
+        ),
+        kpi_agg AS (
+            SELECT
+                report_id,
+                json_object_agg(category, ids) as kpi_data
+            FROM (
+                SELECT report_id, category, json_agg(patient_id) as ids
+                FROM report_kpi_entries
+                WHERE report_id IN (SELECT id FROM target_reports)
+                GROUP BY report_id, category
+            ) cat_grouped
+            GROUP BY report_id
+        ),
+        fdc_agg AS (
+            SELECT
+                report_id,
+                json_agg(json_build_object(
+                    'patient_id', patient_id,
+                    'fdc_type', fdc_type,
+                    'regimen_name', regimen_name,
+                    'phase', phase,
+                    'daily_dose_text', daily_dose_text,
+                    'patient_name', patient_name,
+                    'patient_type', patient_type,
+                    'weight_kg', weight_kg,
+                    'weight_band', weight_band,
+                    'daily_tablets', daily_tablets,
+                    'strips', strips,
+                    'recommended_strips', recommended_strips,
+                    'supply_issued', supply_issued
+                ) ORDER BY position) as fdc_data
+            FROM report_fdc_details
+            WHERE report_id IN (SELECT id FROM target_reports)
+            GROUP BY report_id
+        ),
+        names_agg AS (
+            SELECT
+                report_id,
+                json_agg(name ORDER BY position) as names_data
+            FROM report_visited_names
+            WHERE report_id IN (SELECT id FROM target_reports)
+            GROUP BY report_id
+        )
+        SELECT
+            r.*,
+            COALESCE(k.kpi_data, '{{}}'::json) as _kpi_json,
+            COALESCE(f.fdc_data, '[]'::json) as _fdc_json,
+            COALESCE(v.names_data, '[]'::json) as _visited_names_json
+        FROM target_reports r
+        LEFT JOIN kpi_agg k ON r.id = k.report_id
+        LEFT JOIN fdc_agg f ON r.id = f.report_id
+        LEFT JOIN names_agg v ON r.id = v.report_id
+    """
+
+
+def _hydrate_pg_report_rows(pg_rows: list) -> List[dict]:
+    import json as _json
+    hydrated: List[dict] = []
+    for row in (pg_rows or []):
+        item = dict(row)
+        kpi_map = item.pop("_kpi_json", {}) or {}
+        fdc_list = item.pop("_fdc_json", []) or []
+        names_list = item.pop("_visited_names_json", []) or []
+
+        if hasattr(item.get("date_of_reporting"), "strftime"):
+            item["date_of_reporting"] = item["date_of_reporting"].strftime("%Y-%m-%d")
+
+        did = item.get("id") or item.get("doc_id")
+        if not did or isinstance(did, int):
+            c_wp = canonicalize_district(item.get("working_place", "") or item.get("district", ""))
+            fo = str(item.get("fo_name", "")).strip()
+            dt = str(item.get("date_of_reporting", "")).strip()
+            did = f"{c_wp}_{fo}_{dt}".replace(" ", "_").lower()
+        item["id"] = did
+        item.setdefault("doc_id", did)
+
+        for list_field in (
+            "notification_ids", "hiv_dm_ids", "dbt_ids", "sample_collection_ids",
+            "sample_tested_ids", "outcome_assigned_ids", "home_visit_ids",
+            "contact_tracing_ids", "follow_up_ids", "face_to_face_ids",
+            "presumptive_ids", "fdc_provided_ids", "differentiated_tb_ids",
+            "tpt_treatment_start_ids", "tpt_presumptive_ids",
+            "adhar_face_authentication_ids", "consent_with_id_ids",
+            "culture_dst_ids", "kit_consumption_ids", "documents_ids"
+        ):
+            if list_field in kpi_map:
+                item[list_field] = kpi_map[list_field]
+            else:
+                val = item.get(list_field)
+                if isinstance(val, str):
+                    try:
+                        item[list_field] = _json.loads(val)
+                    except Exception:
+                        item[list_field] = []
+                elif not isinstance(val, list):
+                    item[list_field] = []
+
+        item["fdc_details"] = fdc_list if fdc_list else (item.get("fdc_details") or [])
+        item["visited_names"] = names_list if names_list else (item.get("visited_names") or [])
+        hydrated.append(item)
+    return hydrated
+
+
+def _trigger_edge_warm_snapshot(month_prefix: str) -> None:
+    """Offload closed-month compression & CDN upload to Supabase Edge Function (0 Render RAM)."""
+    edge_url = (os.environ.get("BACKUP_EDGE_FUNCTION_URL") or "").strip()
+    cron_secret = (os.environ.get("BACKUP_CRON_SECRET") or "").strip()
+    if not edge_url or not cron_secret:
+        return
+    try:
+        import httpx
+        with httpx.Client(timeout=15.0) as client:
+            client.post(
+                edge_url,
+                json={"action": "warm-snapshot", "month": month_prefix},
+                headers={"X-Backup-Cron-Secret": cron_secret},
+            )
+    except Exception:
+        pass
+
+
+async def get_delta_monthly_reports(
+    month_prefix: str,
+    since_str: str,
+    district_filter: Optional[Set[str]] = None,
+) -> Optional[List[dict]]:
+    """
+    SQL-direct DELTA fetch for reports created/edited after `since_str`.
+    Avoids loading the entire month into Render RAM after cold starts when
+    client IndexedDB already holds the baseline month cache.
+    Returns None if mock/test env, already cached in RAM, or DB unavailable.
+    """
+    if not month_prefix or not since_str or _is_mock_db_env():
+        return None
+    if cache.get(f"shared_raw_month_{month_prefix}") is not None:
+        return None  # Already warm in RAM; let caller filter O(1)
+
+    since_dt = parse_to_ist_datetime(since_str)
+    if not since_dt:
+        return None
+
+    clean_dists = {canonicalize_district(d) for d in district_filter if d and str(d).strip().lower() != "all"} if district_filter else None
+    start_date, end_date = get_month_date_range(month_prefix)
+
+    where_clause = (
+        "WHERE r.date_of_reporting >= %s AND r.date_of_reporting <= %s "
+        "AND GREATEST(COALESCE(r.last_edited_at, r.created_at), COALESCE(r.timestamp_completed, r.created_at), r.created_at) > %s"
+    )
+    pg_params: List[Any] = [start_date, end_date, since_dt]
+    if clean_dists:
+        where_clause += " AND (LOWER(TRIM(r.working_place)) = ANY(%s) OR r.district_id::text = ANY(%s))"
+        dists_param = list({str(d).lower() for d in clean_dists} | {str(d) for d in clean_dists})
+        pg_params.extend([dists_param, dists_param])
+
+    try:
+        pg_rows = await asyncio.to_thread(pg_execute_raw, _build_hydrated_reports_sql(where_clause), pg_params, True)
+        if pg_rows is None:
+            return None
+        return _hydrate_pg_report_rows(pg_rows)
+    except Exception:
+        return None
+
+
+def get_deleted_report_ids_since(
+    since_str: str,
+    allowed_dist_set: Optional[Set[str]] = None,
+) -> List[str]:
+    """Combine in-memory deletion tombstones with persistent admin_audit_logs deletions."""
+    norm_since = normalize_timestamp_str(since_str)
+    deleted: List[str] = []
+    seen: Set[str] = set()
+
+    for t in DELETED_REPORTS_TOMBSTONES:
+        if normalize_timestamp_str(t.get("deleted_at", "")) > norm_since and (
+            not allowed_dist_set or not t.get("district") or t.get("district") in allowed_dist_set
+        ):
+            did = str(t.get("doc_id") or "").strip()
+            if did and did not in seen:
+                seen.add(did)
+                deleted.append(did)
+
+    if not _is_mock_db_env():
+        since_dt = parse_to_ist_datetime(since_str)
+        if since_dt:
+            try:
+                rows = pg_execute_raw(
+                    """
+                    SELECT district_name_snapshot, diff
+                    FROM admin_audit_logs
+                    WHERE action_type IN ('DELETE_DAILY_REPORT', 'DELETE_DAY_REPORT')
+                      AND occurred_at > %s
+                    """,
+                    [since_dt],
+                    fetch=True,
+                ) or []
+                for row in rows:
+                    row_dist = canonicalize_district(row.get("district_name_snapshot") or "")
+                    if allowed_dist_set and row_dist and row_dist not in allowed_dist_set:
+                        continue
+                    diff_obj = row.get("diff") or {}
+                    if isinstance(diff_obj, str):
+                        try:
+                            import json as _json
+                            diff_obj = _json.loads(diff_obj)
+                        except Exception:
+                            diff_obj = {}
+                    if isinstance(diff_obj, dict):
+                        for raw_id in (diff_obj.get("deleted_doc_ids") or []):
+                            sid = str(raw_id or "").strip()
+                            if sid and sid not in seen:
+                                seen.add(sid)
+                                deleted.append(sid)
+            except Exception:
+                pass
+
+    return deleted
 
 
 async def get_raw_monthly_reports(
@@ -499,70 +778,7 @@ async def get_raw_monthly_reports(
             dists_param = list({str(d).lower() for d in clean_dists} | {str(d) for d in clean_dists})
             pg_params.extend([dists_param, dists_param])
 
-        hydrated_sql = f"""
-            WITH target_reports AS (
-                SELECT
-                    r.id, r.legacy_doc_id, r.fo_name, r.working_place, r.date_of_reporting,
-                    r.timestamp_completed, r.created_at, r.submitted_morning_time,
-                    r.morning_submission_label, r.is_next_day_submission,
-                    r.total_km, r.morning_km, r.evening_km,
-                    r.remark, r.admin_remark, r.admin_remark_by,
-                    r.submission_count, r.is_override_used, r.last_edited_at
-                FROM daily_field_reports r
-                {where_clause}
-            ),
-            kpi_agg AS (
-                SELECT 
-                    report_id, 
-                    json_object_agg(category, ids) as kpi_data
-                FROM (
-                    SELECT report_id, category, json_agg(patient_id) as ids
-                    FROM report_kpi_entries
-                    WHERE report_id IN (SELECT id FROM target_reports)
-                    GROUP BY report_id, category
-                ) cat_grouped
-                GROUP BY report_id
-            ),
-            fdc_agg AS (
-                SELECT 
-                    report_id,
-                    json_agg(json_build_object(
-                        'patient_id', patient_id,
-                        'fdc_type', fdc_type,
-                        'regimen_name', regimen_name,
-                        'phase', phase,
-                        'daily_dose_text', daily_dose_text,
-                        'patient_name', patient_name,
-                        'patient_type', patient_type,
-                        'weight_kg', weight_kg,
-                        'weight_band', weight_band,
-                        'daily_tablets', daily_tablets,
-                        'strips', strips,
-                        'recommended_strips', recommended_strips,
-                        'supply_issued', supply_issued
-                    ) ORDER BY position) as fdc_data
-                FROM report_fdc_details
-                WHERE report_id IN (SELECT id FROM target_reports)
-                GROUP BY report_id
-            ),
-            names_agg AS (
-                SELECT 
-                    report_id,
-                    json_agg(name ORDER BY position) as names_data
-                FROM report_visited_names
-                WHERE report_id IN (SELECT id FROM target_reports)
-                GROUP BY report_id
-            )
-            SELECT 
-                r.*,
-                COALESCE(k.kpi_data, '{{}}'::json) as _kpi_json,
-                COALESCE(f.fdc_data, '[]'::json) as _fdc_json,
-                COALESCE(v.names_data, '[]'::json) as _visited_names_json
-            FROM target_reports r
-            LEFT JOIN kpi_agg k ON r.id = k.report_id
-            LEFT JOIN fdc_agg f ON r.id = f.report_id
-            LEFT JOIN names_agg v ON r.id = v.report_id
-        """
+        hydrated_sql = _build_hydrated_reports_sql(where_clause)
 
         pg_rows = []
         try:
@@ -584,50 +800,7 @@ async def get_raw_monthly_reports(
             )
 
         if pg_rows:
-            for row in pg_rows:
-                item = dict(row)
-                kpi_map = item.pop("_kpi_json", {}) or {}
-                fdc_list = item.pop("_fdc_json", []) or []
-                names_list = item.pop("_visited_names_json", []) or []
-
-                if hasattr(item.get("date_of_reporting"), "strftime"):
-                    item["date_of_reporting"] = item["date_of_reporting"].strftime("%Y-%m-%d")
-
-                did = item.get("id") or item.get("doc_id")
-                if not did or isinstance(did, int):
-                    c_wp = canonicalize_district(item.get("working_place", "") or item.get("district", ""))
-                    fo = str(item.get("fo_name", "")).strip()
-                    dt = str(item.get("date_of_reporting", "")).strip()
-                    did = f"{c_wp}_{fo}_{dt}".replace(" ", "_").lower()
-                item["id"] = did
-                item.setdefault("doc_id", did)
-
-                # Deserialize JSON columns or hydrate from child table kpi_map
-                for list_field in (
-                    "notification_ids", "hiv_dm_ids", "dbt_ids", "sample_collection_ids",
-                    "sample_tested_ids", "outcome_assigned_ids", "home_visit_ids",
-                    "contact_tracing_ids", "follow_up_ids", "face_to_face_ids",
-                    "presumptive_ids", "fdc_provided_ids", "differentiated_tb_ids",
-                    "tpt_treatment_start_ids", "tpt_presumptive_ids",
-                    "adhar_face_authentication_ids", "consent_with_id_ids",
-                    "culture_dst_ids", "kit_consumption_ids", "documents_ids"
-                ):
-                    if list_field in kpi_map:
-                        item[list_field] = kpi_map[list_field]
-                    else:
-                        val = item.get(list_field)
-                        if isinstance(val, str):
-                            try:
-                                import json as _json
-                                item[list_field] = _json.loads(val)
-                            except Exception:
-                                item[list_field] = []
-                        elif not isinstance(val, list):
-                            item[list_field] = []
-
-                item["fdc_details"] = fdc_list if fdc_list else (item.get("fdc_details") or [])
-                item["visited_names"] = names_list if names_list else (item.get("visited_names") or [])
-                raw_list.append(item)
+            raw_list.extend(_hydrate_pg_report_rows(pg_rows))
     except Exception as pge:
         print(f"[get_raw_monthly_reports] PG query notice: {pge}")
 
@@ -660,23 +833,34 @@ async def get_raw_monthly_reports(
     if clean_dists:
         filtered_list = [d for d in raw_list if canonicalize_district(d.get("working_place") or d.get("district", "")) in clean_dists]
         if dist_cache_key != full_cache_key:
-            cache.set(dist_cache_key, filtered_list, ttl=3600)
+            cache.set(dist_cache_key, filtered_list, ttl=300)
         return filtered_list
 
-    # Save statewide monthly cache
-    cache.set(full_cache_key, raw_list, ttl=3600) # 1-hour shared cache
-
-    # Persist compressed L2/Cloud Storage snapshot only for statewide closed months (prevents Sub-Admin pollution)
+    # Save statewide monthly cache (shorter TTL for closed months to protect 512MB RAM)
     cur_op_m = get_ist_now().strftime("%Y-%m")
+    month_ttl = 1800 if (not month_prefix or month_prefix >= cur_op_m) else 300
+    cache.set(full_cache_key, raw_list, ttl=month_ttl)
+
+    # Offload compressed CDN snapshot build to Supabase Edge Function (0 Render RAM) when available
     if month_prefix and month_prefix < cur_op_m and raw_list:
         try:
+            import sys
             import threading
-            threading.Thread(
-                target=save_compressed_json,
-                args=(f"month_{month_prefix}", raw_list),
-                kwargs={"cache_control_seconds": 86400, "upload_cloud": True},
-                daemon=True,
-            ).start()
+            edge_url = (os.environ.get("BACKUP_EDGE_FUNCTION_URL") or "").strip()
+            cron_secret = (os.environ.get("BACKUP_CRON_SECRET") or "").strip()
+            if edge_url and cron_secret and "pytest" not in sys.modules:
+                threading.Thread(
+                    target=_trigger_edge_warm_snapshot,
+                    args=(month_prefix,),
+                    daemon=True,
+                ).start()
+            else:
+                threading.Thread(
+                    target=save_compressed_json,
+                    args=(f"month_{month_prefix}", raw_list),
+                    kwargs={"cache_control_seconds": 86400, "upload_cloud": True},
+                    daemon=True,
+                ).start()
         except Exception:
             pass
 

@@ -230,6 +230,10 @@ async def _realtime_worker_loop() -> None:
             )
             for p in pending:
                 p.cancel()
+                try:
+                    await p
+                except BaseException:
+                    pass
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -245,7 +249,7 @@ async def _realtime_worker_loop() -> None:
             if client is not None:
                 try:
                     await client.close()
-                except Exception:
+                except BaseException:
                     pass
 
         if _realtime_stop_event and not _realtime_stop_event.is_set():
@@ -280,7 +284,7 @@ async def stop_realtime_invalidator() -> None:
         _realtime_task.cancel()
         try:
             await _realtime_task
-        except Exception:
+        except BaseException:
             pass
     _realtime_task = None
     _realtime_stop_event = None
