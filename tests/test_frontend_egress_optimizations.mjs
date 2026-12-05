@@ -102,6 +102,14 @@ async function runTests() {
 
   assert.ok(adminSrc.includes('330 * 60000'), 'AdminDashboard.jsx fallback syncStamp must use IST offset (+05:30) rather than raw UTC');
 
+  const vercelCfg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'dfy-frontend/vercel.json'), 'utf8'));
+  const assetsRule = (vercelCfg.headers || []).find((h) => h.source === '/assets/(.*)');
+  assert.ok(assetsRule, 'vercel.json must configure immutable edge caching for /assets/(.*)');
+  assert.ok(
+    (assetsRule.headers || []).some((hdr) => /immutable/i.test(hdr.value)),
+    'vercel.json /assets/(.*) rule must specify immutable Cache-Control'
+  );
+
   console.log('ALL_FRONTEND_EGRESS_TESTS_PASSED');
 }
 

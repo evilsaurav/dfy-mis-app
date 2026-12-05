@@ -194,20 +194,24 @@ async def _realtime_worker_loop() -> None:
         ws_url = f"{ws_base}/realtime/v1"
 
         client = None
+        connected_at = time.monotonic()
         try:
             from realtime import AsyncRealtimeClient, RealtimePostgresChangesListenEvent
 
             client = AsyncRealtimeClient(
                 ws_url,
                 token=sb_key,
-                auto_reconnect=True,
+                auto_reconnect=False,
                 params={"apikey": sb_key},
                 hb_interval=25,
-                max_retries=3,
+                max_retries=1,
             )
             await client.connect()
             channel = client.channel("dfy-mis-db-sync")
-            for tbl in ("daily_field_reports", "attendance_leaves", "staff_directory"):
+            tables = ["daily_field_reports", "attendance_leaves"]
+            if (os.environ.get("REALTIME_INCLUDE_STAFF", "false") or "").strip().lower() in ("1", "true", "yes"):
+                tables.append("staff_directory")
+            for tbl in tables:
                 channel.on_postgres_changes(
                     RealtimePostgresChangesListenEvent.All,
                     _handle_realtime_change,
@@ -218,22 +222,17 @@ async def _realtime_worker_loop() -> None:
 
             with _state_lock:
                 _sync_state["realtime_active"] = True
-            backoff_sec = 5.0
             logger.info("[realtime-sync] Connected to Supabase Realtime postgres_changes")
 
-            # Listen until cancelled or stopped
-            listen_task = asyncio.create_task(client.listen())
-            stop_wait = asyncio.create_task(_realtime_stop_event.wait())
-            done, pending = await asyncio.wait(
-                {listen_task, stop_wait},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for p in pending:
-                p.cancel()
+            # Hold connection open cleanly without calling deprecated no-op client.listen()
+            while _realtime_stop_event and not _realtime_stop_event.is_set():
+                if not getattr(client, "is_connected", False):
+                    break
                 try:
-                    await p
-                except BaseException:
-                    pass
+                    await asyncio.wait_for(_realtime_stop_event.wait(), timeout=15.0)
+                    break
+                except asyncio.TimeoutError:
+                    continue
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -247,23 +246,38 @@ async def _realtime_worker_loop() -> None:
             with _state_lock:
                 _sync_state["realtime_active"] = False
             if client is not None:
+                child_tasks = [
+                    t for t in (
+                        getattr(client, "_listen_task", None),
+                        getattr(client, "_heartbeat_task", None),
+                    )
+                    if t is not None
+                ]
                 try:
                     await client.close()
                 except BaseException:
                     pass
+                if child_tasks:
+                    try:
+                        await asyncio.gather(*child_tasks, return_exceptions=True)
+                    except BaseException:
+                        pass
 
+        # Only reset backoff if the connection stayed healthy for > 60s
+        if (time.monotonic() - connected_at) > 60.0:
+            backoff_sec = 5.0
         if _realtime_stop_event and not _realtime_stop_event.is_set():
             await asyncio.sleep(backoff_sec)
             backoff_sec = min(backoff_sec * 2.0, 300.0)
 
 
 async def start_realtime_invalidator() -> None:
-    """Start background Supabase Realtime listener if configured and not in test mode."""
+    """Start background Supabase Realtime listener if explicitly enabled and not in test mode."""
     global _realtime_task, _realtime_stop_event
     if _is_test_runtime():
         return
-    enabled = (os.environ.get("ENABLE_SUPABASE_REALTIME", "true") or "").strip().lower()
-    if enabled in ("0", "false", "no", "off"):
+    enabled = (os.environ.get("ENABLE_SUPABASE_REALTIME", "false") or "").strip().lower()
+    if enabled not in ("1", "true", "yes", "on"):
         return
     sb_url = (os.environ.get("SUPABASE_URL") or "").strip()
     sb_key = _get_supabase_key()

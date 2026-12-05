@@ -27,8 +27,10 @@ from backend.core.helpers import (
 )
 from backend.core.master_ledger import (
     get_cached_staff_targets_for_month,
-    get_raw_monthly_reports
+    get_raw_monthly_reports,
+    _is_mock_db_env,
 )
+from backend.core.styles import rows_to_styled_excel_bytes
 from backend.core.supabase import (
     pg_query_table,
     pg_fetch_one,
@@ -129,14 +131,20 @@ async def download_excel(month: Optional[str] = None, admin: dict = Depends(get_
                     
                 consolidated_data.append(row)
 
-        import pandas as pd  # lazy import
-        import openpyxl
-        df = pd.DataFrame(consolidated_data)
-        df.loc[len(df)] = pd.Series({'Date': 'Generated on DFY MIS by Saurav Kumar'})
-        output = io.BytesIO()
-        with pd.ExcelWriter(output, engine='openpyxl') as writer:
-            df.to_excel(writer, index=False, sheet_name='Consolidated Report')
-        output.seek(0)
+        consolidated_data.append({"Date": "Generated on DFY MIS by Saurav Kumar"})
+        export_cols = [
+            "Date", "Name", "Designation", "Block",
+            *list_fields_mapping.values(),
+            "Morning KM", "Evening KM", "Total KM", "Doctors Visited",
+            "Morning KM Photo", "Evening KM Photo", "Remarks",
+        ]
+        excel_bytes = rows_to_styled_excel_bytes(
+            consolidated_data,
+            columns=export_cols,
+            sheet_name="Consolidated Report",
+            apply_style=False,
+        )
+        output = io.BytesIO(excel_bytes)
         
         actor_name = admin.get("name") or admin.get("username", "Admin")
         actor_id = admin.get("user_id") or admin.get("username", "admin")
@@ -177,7 +185,6 @@ def generate_district_kpi_bytes(
     target_records: Optional[list] = None,
     district_targets_map: Optional[dict] = None
 ) -> Optional[bytes]:
-    import pandas as pd  # lazy — cached in sys.modules after first call
     import openpyxl
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
     from openpyxl.utils import get_column_letter
@@ -410,12 +417,30 @@ def generate_district_kpi_bytes(
                             target_map[f_name] = t_val
         else:
             try:
-                t_rows = pg_query_table("staff_targets", filters={"district": district})
+                prev_m = get_previous_month(month_prefix)
+                m_dates = [f"{month_prefix}-01"]
+                if prev_m:
+                    m_dates.append(f"{prev_m}-01")
+                t_rows = pg_execute_raw(
+                    """
+                    SELECT st.month, st.target, s.name AS fo_name
+                    FROM staff_targets st
+                    JOIN staff_directory s ON st.staff_id = s.id AND s.deleted_at IS NULL
+                    WHERE (LOWER(TRIM(s.district)) = ANY(%s) OR s.district = ANY(%s))
+                      AND st.month::text = ANY(%s)
+                    """,
+                    [lowers, alias_queries, m_dates],
+                    fetch=True,
+                ) or []
+                if not any(isinstance(r, dict) and "target" in r for r in t_rows) and _is_mock_db_env():
+                    t_rows = pg_query_table("staff_targets", filters={"district": district})
                 for t_data in t_rows:
                     f_name = normalize_staff_name(t_data.get("fo_name", ""))
                     if f_name:
                         t_val = int(t_data.get("target", 50)) if str(t_data.get("target", "")).isdigit() else 50
-                        if t_data.get("month") == month_prefix:
+                        tm = t_data.get("month")
+                        tm_str = tm.strftime("%Y-%m") if hasattr(tm, "strftime") else str(tm or "")[:7]
+                        if tm_str == month_prefix:
                             target_map[f_name] = t_val
                         elif f_name not in target_map:
                             target_map[f_name] = t_val

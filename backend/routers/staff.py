@@ -32,6 +32,7 @@ from backend.core.styles import (
     safe_filename,
     ExcelStreamingResponse,
     style_excel_worksheet,
+    rows_to_styled_excel_bytes,
     EXCEL_HEADER_BORDER,
     EXCEL_THIN_BORDER,
     EXCEL_TOTAL_ROW_BORDER
@@ -1051,24 +1052,17 @@ async def export_staff_pins(district: Optional[str] = "All", districts: Optional
         for idx, r in enumerate(rows):
             r["S.No"] = idx + 1
             
-        import pandas as pd  # lazy — only loaded when staff export is requested
-        df = pd.DataFrame(rows)
-        output = io.BytesIO()
-        with pd.ExcelWriter(output, engine='openpyxl') as writer:
-            sheet_title = f"PINs {district}" if len(district) < 20 else "Staff PINs"
-            df.to_excel(writer, index=False, sheet_name=sheet_title[:31])
-            ws = writer.sheets[sheet_title[:31]]
-            style_excel_worksheet(ws, header_fill_color="1E3A8A")
-            wb = writer.book
-            wb.properties.creator = "Saurav Kumar"
-            wb.properties.lastModifiedBy = "Saurav Kumar"
-            wb.properties.company = "Doctors For You"
-            from openpyxl.styles import Font
-            footer_row = ws.max_row + 2
-            f_cell = ws.cell(row=footer_row, column=1, value="Generated on DFY MIS by Saurav Kumar • State Health Monitoring Cell")
-            f_cell.font = Font(name="Calibri", size=9, italic=True, color="6B7280")
-                
-        output.seek(0)
+        sheet_title = f"PINs {district}" if len(district) < 20 else "Staff PINs"
+        pin_cols = ["S.No", "District", "Officer Name", "Designation", "4-Digit PIN", "Status"]
+        excel_bytes = rows_to_styled_excel_bytes(
+            rows,
+            columns=pin_cols,
+            sheet_name=sheet_title,
+            header_fill_color="1E3A8A",
+            creator="Saurav Kumar",
+            footer_text="Generated on DFY MIS by Saurav Kumar • State Health Monitoring Cell",
+        )
+        output = io.BytesIO(excel_bytes)
         filename = f"DFY_Staff_PIN_Directory_{district}_{datetime.now().strftime('%Y-%m-%d')}.xlsx"
         return StreamingResponse(output, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f"attachment; filename={filename}"})
     except HTTPException:

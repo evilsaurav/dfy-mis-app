@@ -216,15 +216,21 @@ def _is_mock_db_env() -> bool:
     if main_mod is not None and hasattr(main_mod, "db"):
         candidates.append(getattr(main_mod, "db"))
     for obj in candidates:
-        if obj is None or type(obj).__name__ == "_DatabaseProxy":
+        if obj is None:
+            continue
+        coll = getattr(obj, "collection", None)
+        if (
+            hasattr(coll, "mock_calls")
+            or type(coll).__name__ in ["Mock", "MagicMock", "NonCallableMock"]
+        ):
+            return True
+        if type(obj).__name__ == "_DatabaseProxy":
             continue
         if (
             hasattr(obj, "mock_calls")
             or hasattr(obj, "_mock_return_value")
             or type(obj).__name__ in ["Mock", "MagicMock", "NonCallableMock", "MockFirestore"]
             or hasattr(obj, "store")
-            or hasattr(getattr(obj, "collection", None), "mock_calls")
-            or type(getattr(obj, "collection", None)).__name__ in ["Mock", "MagicMock"]
         ):
             return True
     return False
@@ -760,7 +766,7 @@ async def get_raw_monthly_reports(
         if month_prefix and month_prefix < cur_op_m:
             snap_list = load_compressed_json(f"month_{month_prefix}", max_age_seconds=86400, try_cloud=True)
             if isinstance(snap_list, list) and len(snap_list) > 0:
-                cache.set(full_cache_key, snap_list, ttl=3600)
+                cache.set(full_cache_key, snap_list, ttl=300)
                 _touch_monthly_lru_cache(full_cache_key, cur_op_m=cur_op_m)
                 if clean_dists:
                     return [d for d in snap_list if canonicalize_district(d.get("working_place") or d.get("district", "")) in clean_dists]

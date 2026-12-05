@@ -36,7 +36,7 @@ from backend.core.helpers import (
     get_ip_location,
     log_admin_activity
 )
-from backend.core.styles import style_excel_worksheet
+from backend.core.styles import style_excel_worksheet, rows_to_styled_excel_bytes
 
 router = APIRouter(tags=["rbac_audit"])
 
@@ -711,18 +711,17 @@ async def export_audit_logs(
                 "Device": client_dev
             })
             
-        import pandas as pd  # lazy import avoids ~60MB pandas/numpy startup RAM on Render
-        df = pd.DataFrame(rows)
-        output = io.BytesIO()
-        try:
-            with pd.ExcelWriter(output, engine='openpyxl') as writer:
-                df.to_excel(writer, index=False, sheet_name="Admin Audit Trail")
-                ws = writer.sheets["Admin Audit Trail"]
-                style_excel_worksheet(ws, header_fill_color="1E293B")
-            output.seek(0)
-        finally:
-            del df
-            release_process_memory()
+        audit_cols = [
+            "S.No", "Timestamp (IST)", "Admin User", "Role", "Action Type",
+            "District", "Target Officer", "Activity Details", "IP Address", "Location", "Device",
+        ]
+        excel_bytes = rows_to_styled_excel_bytes(
+            rows,
+            columns=audit_cols,
+            sheet_name="Admin Audit Trail",
+            header_fill_color="1E293B",
+        )
+        output = io.BytesIO(excel_bytes)
         filename = f"DFY_Admin_Audit_Trail_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
         return StreamingResponse(
             output,

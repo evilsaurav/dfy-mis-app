@@ -525,6 +525,8 @@ def test_database_proxy_is_not_treated_as_mock_env():
     assert hasattr(database.db, "_mock_name") is False
     with patch.object(master_ledger, "db", database.db):
         assert master_ledger._is_mock_db_env() is False
+    with patch.object(main.db, "collection", MagicMock()):
+        assert master_ledger._is_mock_db_env() is True
     with patch.object(master_ledger, "db", MagicMock()):
         assert master_ledger._is_mock_db_env() is True
 
@@ -638,4 +640,135 @@ def test_init_last_reports_modified_ts_syncs_from_pg():
     finally:
         master_ledger.LAST_REPORTS_MODIFIED_TS = prev_ts
         master_ledger._LAST_MUT_SYNCED_FROM_DB = prev_flag
+
+
+@pytest.mark.asyncio
+async def test_realtime_invalidator_disabled_by_default_no_task():
+    realtime_sync._realtime_task = None
+    realtime_sync._realtime_stop_event = None
+    with patch.object(realtime_sync, "_is_test_runtime", return_value=False), \
+         patch.dict(os.environ, {"SUPABASE_URL": "https://x.supabase.co", "SUPABASE_SERVICE_KEY": "k"}, clear=False):
+        os.environ.pop("ENABLE_SUPABASE_REALTIME", None)
+        await realtime_sync.start_realtime_invalidator()
+        assert realtime_sync._realtime_task is None
+        assert realtime_sync.get_sync_version()["realtime_active"] is False
+
+
+def test_maybe_release_process_memory_throttled():
+    from backend.core import cache as cache_mod
+
+    prev_cnt = cache_mod._trim_call_count
+    prev_ts = cache_mod._last_trim_mono
+    try:
+        cache_mod._trim_call_count = 0
+        cache_mod._last_trim_mono = 0.0
+        with patch.object(cache_mod, "release_process_memory") as mock_rel:
+            assert cache_mod.maybe_release_process_memory(min_interval_sec=60.0, every_n_calls=3) is False
+            assert cache_mod.maybe_release_process_memory(min_interval_sec=60.0, every_n_calls=3) is False
+            assert cache_mod.maybe_release_process_memory(min_interval_sec=60.0, every_n_calls=3) is True
+            assert mock_rel.call_count == 1
+            # Next batch within cooldown skips release_process_memory
+            for _ in range(3):
+                assert cache_mod.maybe_release_process_memory(min_interval_sec=60.0, every_n_calls=3) is False
+            assert mock_rel.call_count == 1
+    finally:
+        cache_mod._trim_call_count = prev_cnt
+        cache_mod._last_trim_mono = prev_ts
+
+
+def test_small_excel_exports_avoid_pandas_and_build_valid_xlsx():
+    import io
+    import openpyxl
+    from backend.core.styles import rows_to_styled_excel_bytes
+
+    for mod_path in (
+        "backend/routers/kpi.py",
+        "backend/routers/rbac_audit.py",
+        "backend/routers/staff.py",
+        "backend/routers/reports.py",
+    ):
+        src = (ROOT_DIR / mod_path).read_text(encoding="utf-8")
+        assert "import pandas" not in src, f"{mod_path} must not import pandas"
+
+    # Empty rows still produce a valid styled header workbook
+    empty_xlsx = rows_to_styled_excel_bytes([], columns=["District", "Target"], sheet_name="Empty", creator="Saurav")
+    wb_empty = openpyxl.load_workbook(io.BytesIO(empty_xlsx))
+    assert wb_empty.active.cell(1, 1).value == "District"
+    wb_empty.close()
+
+    # Populated rows + footer render cleanly
+    pop_xlsx = rows_to_styled_excel_bytes(
+        [{"District": "Patna", "Count": 12}],
+        columns=["District", "Count"],
+        sheet_name="Summary",
+        header_fill_color="1E3A8A",
+        footer_text="Generated on DFY MIS",
+    )
+    wb_pop = openpyxl.load_workbook(io.BytesIO(pop_xlsx))
+    ws = wb_pop.active
+    assert ws.cell(2, 1).value == "Patna"
+    assert ws.cell(2, 2).value == 12
+    assert ws.cell(4, 1).value == "Generated on DFY MIS"
+    wb_pop.close()
+
+
+def test_my_profile_stats_zero_reports_skips_district_hydration_in_pg():
+    from unittest.mock import AsyncMock
+
+    cache.delete_prefix("profile_")
+    client = TestClient(main.app)
+    with patch("backend.routers.reports._is_mock_db_env", return_value=False), \
+         patch("backend.routers.reports.resolve_staff_and_district_ids", return_value=(12, 5)), \
+         patch("backend.routers.reports.pg_execute_raw", side_effect=[[{"pin": "1234", "is_active": True}], [{"target": 55}], [], []]), \
+         patch("backend.routers.reports.get_raw_monthly_reports", new_callable=AsyncMock) as mock_raw:
+        resp = client.post(
+            "/my-profile-stats",
+            json={"working_place": "Patna", "fo_name": "Test Zero FO", "pin": "1234", "month": "2026-12"},
+        )
+    assert resp.status_code == 200
+    assert resp.json()["target"] == 55
+    assert resp.json()["total_achieved"] == 0
+    mock_raw.assert_not_called()
+
+
+def test_submit_daily_report_clamps_submission_count_to_2():
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock
+
+    client = TestClient(main.app)
+    existing = {
+        "id": 444,
+        "fo_name": "Ramudgar Rajak",
+        "working_place": "Madhubani",
+        "date_of_reporting": "2026-11-16",
+        "submission_count": 2,
+        "notification_ids": ["11111"],
+    }
+    captured_update = {}
+
+    def fake_pg_update(table, payload, filters=None):
+        if table == "daily_field_reports":
+            captured_update.update(payload)
+        return True
+
+    with patch("backend.routers.reports.pg_execute_raw", return_value=[{"id": 135, "name": "Ramudgar Rajak", "district": "Madhubani", "pin": "5566", "is_active": True}]), \
+         patch("backend.routers.reports.pg_fetch_one", side_effect=[existing, existing]), \
+         patch("backend.routers.reports.check_patient_ids_90day_notification_duplicates_batch", return_value={}), \
+         patch("backend.routers.reports.get_district_90day_notified_ids", new_callable=AsyncMock, return_value=set()), \
+         patch("backend.routers.reports.resolve_staff_and_district_ids", return_value=(135, 13)), \
+         patch("backend.routers.reports.pg_update_row", side_effect=fake_pg_update), \
+         patch("backend.routers.reports.get_db_connection", side_effect=lambda: nullcontext(None)):
+        resp = client.post(
+            "/submit-daily-report",
+            json={
+                "working_place": "Madhubani",
+                "fo_name": "Ramudgar Rajak",
+                "pin": "5566",
+                "date_of_reporting": "2026-11-16",
+                "notification_ids": ["22222"],
+            },
+        )
+    assert resp.status_code == 200
+    assert captured_update["submission_count"] == 2
+
 

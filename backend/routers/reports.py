@@ -51,6 +51,9 @@ from backend.core.master_ledger import (
     get_last_mutation_str,
     get_delta_monthly_reports,
     get_deleted_report_ids_since,
+    _is_mock_db_env,
+    _build_hydrated_reports_sql,
+    _hydrate_pg_report_rows,
     DELETED_REPORTS_TOMBSTONES,
     record_report_mutation,
     upsert_in_memory_report,
@@ -64,6 +67,7 @@ from backend.core.styles import (
     safe_filename,
     ExcelStreamingResponse,
     style_excel_worksheet,
+    rows_to_styled_excel_bytes,
     EXCEL_HEADER_BORDER,
     EXCEL_THIN_BORDER,
     EXCEL_TOTAL_ROW_BORDER
@@ -965,8 +969,8 @@ async def submit_daily_report(
                 old_list = list(existing_report.get(cat_key) or [])
                 delta_counts[metric_name] = len(set(new_vals) - set(old_list))
 
-            # Increment submission_count for subsequent submissions
-            payload["submission_count"] = (existing_report.get("submission_count") or 1) + 1
+            # Increment submission_count for subsequent submissions (DB constraint chk_dfr_submission_count allows 1 or 2)
+            payload["submission_count"] = min(2, max(1, int(existing_report.get("submission_count") or 1) + 1))
 
             for k, v in payload.items():
                 if isinstance(v, list) and k.endswith("_ids"):
@@ -1116,6 +1120,10 @@ async def submit_daily_report(
         pg_payload["staff_id"] = resolved_staff_id
         pg_payload["district_id"] = resolved_district_id
         pg_payload["last_edited_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            pg_payload["submission_count"] = 1 if int(pg_payload.get("submission_count") or 1) <= 1 else 2
+        except Exception:
+            pg_payload["submission_count"] = 1
 
         # Upsert parent row in daily_field_reports and retrieve integer PK 'id'
         int_report_id = None
@@ -1894,8 +1902,9 @@ async def my_profile_stats(req: ProfileStatsRequest):
                             target_val = 50
                         break
 
-            # 3. Targeted Monthly Reports Lookup (Pushdown to PostgreSQL with Indexes, < 15ms target)
+            # 3. Targeted Monthly Reports Lookup (Single-trip CTE pushdown to PostgreSQL)
             reports = []
+            pg_query_failed = False
             try:
                 start_date, end_date = get_month_date_range(req_month)
                 dist_param = list({str(clean_wp).lower(), str(clean_wp)})
@@ -1906,40 +1915,39 @@ async def my_profile_stats(req: ProfileStatsRequest):
                     fo_variants.update(["vinay prakash", "vinay kumar", "vinay kumar lt", "vinayprakash", "vinaykumar", "vinaykumarlt"])
                 fo_param = list(fo_variants)
 
-                officer_sql = """
-                    SELECT r.* FROM daily_field_reports r
-                    WHERE (
-                        (r.staff_id = %s AND %s IS NOT NULL)
-                        OR (
-                            (LOWER(TRIM(r.working_place)) = ANY(%s) OR r.district_id::text = ANY(%s))
-                            AND (
-                                LOWER(TRIM(r.fo_name)) = ANY(%s)
-                                OR REGEXP_REPLACE(LOWER(COALESCE(r.fo_name, '')), '[^a-z0-9]', '', 'g') = ANY(%s)
-                            )
+                dist_id_or = "OR r.district_id = %s" if resolved_district_id is not None else ""
+                or_clauses = []
+                sql_params: List[Any] = [start_date, end_date]
+                if resolved_staff_id is not None:
+                    or_clauses.append("r.staff_id = %s")
+                    sql_params.append(resolved_staff_id)
+                or_clauses.append(
+                    f"""(
+                        (LOWER(TRIM(r.working_place)) = ANY(%s) {dist_id_or} OR r.district_id::text = ANY(%s))
+                        AND (
+                            LOWER(TRIM(r.fo_name)) = ANY(%s)
+                            OR REGEXP_REPLACE(LOWER(COALESCE(r.fo_name, '')), '[^a-z0-9]', '', 'g') = ANY(%s)
                         )
-                    )
-                    AND r.date_of_reporting >= %s AND r.date_of_reporting <= %s
-                    ORDER BY r.date_of_reporting ASC
-                """
-                sql_params = [
-                    resolved_staff_id, resolved_staff_id,
-                    dist_param, dist_param,
-                    fo_param, fo_param,
-                    start_date, end_date
-                ]
+                    )"""
+                )
+                sql_params.append(dist_param)
+                if resolved_district_id is not None:
+                    sql_params.append(resolved_district_id)
+                sql_params.extend([dist_param, fo_param, fo_param])
 
-                pg_rows = pg_execute_raw(officer_sql, sql_params, fetch=True) or []
-                if not pg_rows and resolved_district_id:
-                    fallback_sql = """
-                        SELECT * FROM daily_field_reports
-                        WHERE date_of_reporting >= %s AND date_of_reporting <= %s
-                          AND (district_id = %s OR LOWER(TRIM(working_place)) = ANY(%s))
-                          AND (LOWER(TRIM(fo_name)) = ANY(%s) OR REGEXP_REPLACE(LOWER(COALESCE(fo_name, '')), '[^a-z0-9]', '', 'g') = ANY(%s))
-                        ORDER BY date_of_reporting ASC
-                    """
-                    pg_rows = pg_execute_raw(fallback_sql, [start_date, end_date, resolved_district_id, dist_param, fo_param, fo_param], fetch=True) or []
+                where_clause = (
+                    "WHERE r.date_of_reporting >= %s AND r.date_of_reporting <= %s "
+                    f"AND ({' OR '.join(or_clauses)}) "
+                    "ORDER BY r.date_of_reporting ASC"
+                )
+                officer_sql = _build_hydrated_reports_sql(where_clause)
 
-                if pg_rows:
+                pg_rows = await asyncio.to_thread(pg_execute_raw, officer_sql, sql_params, True) or []
+                has_cte_json = bool(pg_rows and isinstance(pg_rows[0], dict) and "_kpi_json" in pg_rows[0])
+
+                if pg_rows and has_cte_json:
+                    reports.extend(_hydrate_pg_report_rows(pg_rows))
+                elif pg_rows:
                     report_ids = [r["id"] for r in pg_rows if r.get("id") is not None]
                     kpi_map = defaultdict(lambda: defaultdict(list))
                     fdc_map = defaultdict(list)
@@ -2036,7 +2044,8 @@ async def my_profile_stats(req: ProfileStatsRequest):
                         item["visited_names"] = v_list if v_list else (item.get("visited_names") or [])
                         reports.append(item)
 
-                    # Ensure exact canonical matching
+                # Ensure exact canonical matching
+                if reports:
                     reports = [
                         r for r in reports
                         if canonicalize_district(r.get("working_place", "") or r.get("district", "")) == clean_wp
@@ -2044,10 +2053,11 @@ async def my_profile_stats(req: ProfileStatsRequest):
                     ]
             except Exception as pg_e:
                 print(f"[Profile Stats] PG officer query notice: {pg_e}")
+                pg_query_failed = True
                 reports = []
 
-            # Fallback to get_raw_monthly_reports if PG returned nothing (e.g. mock test mode or offline)
-            if not reports:
+            # Fallback to get_raw_monthly_reports ONLY on PG error or mock test env (never hydrate whole district for 0-report FOs in live DB)
+            if not reports and (pg_query_failed or _is_mock_db_env()):
                 raw_docs = await get_raw_monthly_reports(req_month, district_filter={clean_wp})
                 for d in (raw_docs or []):
                     d_wp = canonicalize_district(d.get("working_place", "") or d.get("district", ""))
@@ -2150,25 +2160,21 @@ async def export_state_summary(month: Optional[str] = None, districts: Optional[
             data["Target %"] = f"{round((ach / tgt) * 100)}%" if tgt > 0 else "0%"
             rows.append(data)
             
-        import pandas as pd  # lazy import
-        df = pd.DataFrame(rows)
-        
-        output = io.BytesIO()
-        with pd.ExcelWriter(output, engine="openpyxl") as writer:
-            df.to_excel(writer, index=False, sheet_name="State Pacing Summary")
-            wb = writer.book
-            wb.properties.creator = "Saurav Kumar"
-            wb.properties.lastModifiedBy = "Saurav Kumar"
-            wb.properties.company = "Doctors For You"
-            wb.properties.title = f"DFY State Pacing Summary - {month}"
-            ws = writer.sheets["State Pacing Summary"]
-            style_excel_worksheet(ws, header_fill_color="1E3A8A")
-            from openpyxl.styles import Font
-            footer_row = ws.max_row + 2
-            f_cell = ws.cell(row=footer_row, column=1, value="Generated on DFY MIS by Saurav Kumar • State Health Monitoring Cell")
-            f_cell.font = Font(name="Calibri", size=9, italic=True, color="6B7280")
-            
-        output.seek(0)
+        state_cols = [
+            "District", "Active Staff", "Monthly Target", "Notifications", "Target %",
+            "Samples Tested", "Presumptive", "DBT Seeded", "TPT Started",
+            "Doctor Visits", "Total Travel KM", "Reports Submitted",
+        ]
+        excel_bytes = rows_to_styled_excel_bytes(
+            rows,
+            columns=state_cols,
+            sheet_name="State Pacing Summary",
+            header_fill_color="1E3A8A",
+            creator="Saurav Kumar",
+            title=f"DFY State Pacing Summary - {month}",
+            footer_text="Generated on DFY MIS by Saurav Kumar • State Health Monitoring Cell",
+        )
+        output = io.BytesIO(excel_bytes)
         filename = f"DFY_State_Pacing_Summary_{month}.xlsx"
         return StreamingResponse(
             output, 
@@ -2762,24 +2768,20 @@ async def export_cascade_alerts(month: Optional[str] = None, district: Optional[
                 "Contact Tracing": "Completed" if a.get("has_contact") else "PENDING",
                 "Diff TB Status": "Completed" if a.get("has_diff_tb") else "PENDING"
             })
-        import pandas as pd  # lazy import
-        df = pd.DataFrame(rows)
-        output = io.BytesIO()
-        with pd.ExcelWriter(output, engine='openpyxl') as writer:
-            sheet_title = f"Cascade Alerts ({district})"
-            df.to_excel(writer, index=False, sheet_name=sheet_title[:31])
-            ws = writer.sheets[sheet_title[:31]]
-            style_excel_worksheet(ws, header_fill_color="B91C1C")
-            wb = writer.book
-            wb.properties.creator = "Saurav Kumar"
-            wb.properties.lastModifiedBy = "Saurav Kumar"
-            wb.properties.company = "Doctors For You"
-            from openpyxl.styles import Font
-            footer_row = ws.max_row + 2
-            f_cell = ws.cell(row=footer_row, column=1, value="Generated on DFY MIS by Saurav Kumar • State Health Monitoring Cell")
-            f_cell.font = Font(name="Calibri", size=9, italic=True, color="6B7280")
-                
-        output.seek(0)
+        cascade_cols = [
+            "S.No", "Patient ID", "District", "Field Officer", "Notification Date",
+            "Days Elapsed", "Risk Level", "Missing Interventions", "HIV/DM Status",
+            "DBT Status", "UDST Status", "Contact Tracing", "Diff TB Status",
+        ]
+        excel_bytes = rows_to_styled_excel_bytes(
+            rows,
+            columns=cascade_cols,
+            sheet_name=f"Cascade Alerts ({district})",
+            header_fill_color="B91C1C",
+            creator="Saurav Kumar",
+            footer_text="Generated on DFY MIS by Saurav Kumar • State Health Monitoring Cell",
+        )
+        output = io.BytesIO(excel_bytes)
         filename = f"DFY_Cascade_Dropout_Alerts_{district}_{month}.xlsx"
         return StreamingResponse(output, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f"attachment; filename={filename}"})
     except HTTPException:
@@ -3708,7 +3710,15 @@ def compute_admin_3m_cohort_summary(
         "officers": officers_out,
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
-    cache.set(cache_key, result, ttl=180)
+    cache.set(cache_key, result, ttl=90)
+    rep_rows.clear()
+    kpi_rows.clear()
+    report_meta.clear()
+    fo_buckets.clear()
+    pid_to_fo_keys.clear()
+    scope_by_month.clear()
+    dist_by_month.clear()
+    release_process_memory()
     return result
 
 

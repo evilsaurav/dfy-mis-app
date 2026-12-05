@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 # --- Core Infrastructure Re-exports (Backwards Compatibility for Tests & Scripts) ---
 from backend.core.database import db, project_id, ENABLE_IN_MEMORY_DERIVATION
 from backend.core.supabase import ensure_database_indexes_exist, close_postgres_pool
-from backend.core.cache import cache, SimpleTTLCache, ACTIVE_MONTHLY_CACHE_KEYS
+from backend.core.cache import cache, SimpleTTLCache, ACTIVE_MONTHLY_CACHE_KEYS, maybe_release_process_memory
 from backend.core.security import (
     JWT_SECRET_KEY,
     JWT_ALGORITHM,
@@ -229,6 +229,14 @@ ALLOWED_ORIGINS = [
 ]
 
 CORS_ORIGIN_REGEX = r"^https://dfy-frontend(-git-[a-zA-Z0-9_-]+|-[a-zA-Z0-9]+-saurav-kumars-projects-[a-zA-Z0-9]+)?\.vercel\.app$"
+
+@app.middleware("http")
+async def periodic_memory_trim_middleware(request: Request, call_next):
+    try:
+        return await call_next(request)
+    finally:
+        if request.method != "OPTIONS" and request.url.path not in ("/", "/health", "/api/sync-version"):
+            maybe_release_process_memory(min_interval_sec=60.0, every_n_calls=25)
 
 app.add_middleware(
     CORSMiddleware,

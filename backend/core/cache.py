@@ -18,6 +18,27 @@ def release_process_memory() -> None:
         pass
 
 
+_trim_lock = threading.Lock()
+_trim_call_count: int = 0
+_last_trim_mono: float = 0.0
+
+
+def maybe_release_process_memory(min_interval_sec: float = 60.0, every_n_calls: int = 25) -> bool:
+    """Amortized periodic GC + glibc malloc_trim so FO/background traffic never accumulates native heap arenas."""
+    global _trim_call_count, _last_trim_mono
+    now = time.monotonic()
+    with _trim_lock:
+        _trim_call_count += 1
+        if _trim_call_count < max(1, int(every_n_calls)):
+            return False
+        if (now - _last_trim_mono) < max(1.0, float(min_interval_sec)):
+            return False
+        _trim_call_count = 0
+        _last_trim_mono = now
+    release_process_memory()
+    return True
+
+
 class SimpleTTLCache:
     def __init__(self, default_ttl: int = 300, disk_persist_dir: Optional[str] = None, max_entries: int = 128):
         self._cache: "OrderedDict[str, Tuple[float, Any]]" = OrderedDict()
