@@ -1787,7 +1787,7 @@ export default function AppGuideModal({
             <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500 shrink-0">
               <span className="flex items-center gap-1.5">
                 <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-                <span>DFY Bihar MIS Operations Standard &bull; Version 2.9.13</span>
+                <span>DFY Bihar MIS Operations Standard &bull; Version 2.9.14</span>
               </span>
               <button
                 type="button"

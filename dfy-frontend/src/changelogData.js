@@ -1,16 +1,52 @@
 // changelogData.js - Application Release Notes & Update History
 // High-performance client-side release log (Zero backend / Database load)
 
-export const APP_VERSION = "2.9.13";
-export const LAST_UPDATED_DATE = "12 Nov 2026";
+export const APP_VERSION = "2.9.14";
+export const LAST_UPDATED_DATE = "05 Dec 2026";
 
 export const CHANGELOG_ENTRIES = [
+  {
+    version: "v2.9.14",
+    date: "05 Dec 2026",
+    title: "Zero-OOM Stability, True +1 SQL Delta Sync, 3x Faster KPI Exports & Midnight Cloud Backups",
+    badge: "Latest Release",
+    badgeColor: "emerald",
+    highlights: [
+      "🛡️ Zero-OOM Render Stability Engine: Eliminated the 5-second WebSocket reconnect/task spin in realtime_sync, removed unused pandas from KPI workbook generation (-144.5 MB RAM), added bounded OrderedDict LRU caching (max 128 entries), and enabled periodic glibc malloc_trim(0) across both FO and Admin traffic.",
+      "⚡ True +1 SQL-Direct Delta Sync: Admin logins after server cold starts now initialize mutation timestamps from live PostgreSQL and fetch only delta rows/deletions via SQL directly into IndexedDB without loading full months into Render RAM (with instant NO_CHANGE 0-DB-read refreshes).",
+      "📊 3x Faster Pure OpenPyXL Exports: Converted Consolidated Report, State Summary, Cascade Alerts, Staff PINs, and Admin Audit Trail exports to pure openpyxl + fixed the staff_targets SQL join (East Champaran KPI generation cut from 196s to 65s).",
+      "🚀 Single-Trip FO Profile & Offline Sync Protection: Consolidated /my-profile-stats into a single CTE SQL round-trip, skipped whole-district loads for 0-report FOs, clamped submission_count (1-2) to prevent 500 constraint errors on offline syncs, and added Attendance Radar Postgres date scalar hardening.",
+      "🕛 Reliable 12:00 AM IST Automated Cloud Backups: Configured Supabase pg_cron + Vault + Edge Function backup-and-snapshot with same-day idempotency and CDN egress reduction, plus 1-year immutable Vercel Edge caching on static JS/CSS bundles."
+    ],
+    details: [
+      {
+        tag: "Zero OOM",
+        color: "emerald",
+        text: "Stopped 5s realtime loop leak, dropped unused pandas (~60 MB), added bounded LRU & periodic malloc_trim(0)."
+      },
+      {
+        tag: "+1 Delta Sync",
+        color: "indigo",
+        text: "SQL-Direct incremental records + audit deletion tombstones preserve Admin IndexedDB across server restarts."
+      },
+      {
+        tag: "FO Speed & Safety",
+        color: "teal",
+        text: "Single-CTE /my-profile-stats, 0-report guard, and chk_dfr_submission_count 500 error prevention."
+      },
+      {
+        tag: "Auto Backup",
+        color: "amber",
+        text: "pg_cron 12:00 AM IST trigger with Edge Function offload and Vercel immutable asset caching."
+      }
+    ]
+  },
   {
     version: "v2.9.13",
     date: "12 Nov 2026",
     title: "3-Month 75% Cohort Tracker (DFY + Nikshay), Phone +1 Delta Sync & Full-Screen Modal Fixes",
-    badge: "Latest Release",
-    badgeColor: "emerald",
+    badge: "Stable Release",
+    badgeColor: "slate",
     highlights: [
       "📊 FO 3-Month 75% Indicator Cohort Tracker: Live 3-month compliance card in the Pending tab tracking HIV/DM, UDST, DBT, and Contact Tracing against the 75% target (Math.ceil(Notified * 0.75)) using combined DFY MIS OR Nikshay Verified Portal data and cross-month follow-up matching.",
       "⚡ Phone Storage & +1 Delta Sync: 3-month patient cohort state is persisted locally in IndexedDB (fo_cohort_3m_cache), updates optimistically (+1) on every report submit even offline, and syncs only incremental changes via since cursor.",

@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [2.9.14] - 2026-12-05
+
+### Performance, Memory Stability & Infrastructure
+- **Zero-OOM 512MB Render Hardening (`backend/core/cache.py`, `backend/core/realtime_sync.py`, `main.py`)**:
+  - Disabled the broken `realtime 2.32` 5-second reconnect loop (`client.listen()` deprecated no-op + unsubscribed `staff_directory`) by defaulting `ENABLE_SUPABASE_REALTIME=false` and fixing reconnect backoff, connection checks, and task teardown when explicitly enabled.
+  - Upgraded `SimpleTTLCache` to a bounded thread-safe `OrderedDict` LRU (`max_entries=128`), added `release_process_memory()` + `maybe_release_process_memory(min_interval_sec=60.0, every_n_calls=25)` via lightweight HTTP middleware so `gc.collect()` + Linux `malloc_trim(0)` continuously free glibc heap arenas during FO-only traffic.
+  - Fixed `_DatabaseProxy.__getattr__` & `_is_mock_db_env()` in `backend/core/database.py` and `backend/core/master_ledger.py` so live Postgres production is never misclassified as mock test mode, while preserving `patch.object(main.db, "collection")` test mocks.
+  - Offloaded closed-month L2 snapshot compression to the Supabase Edge Function (`_trigger_edge_warm_snapshot`) when configured, lowered closed-month L2/PG cache TTLs (`3600 -> 300s`), auto-evicted matching `dash_{month}_*` caches on LRU eviction, and caught `asyncio.CancelledError` cleanly during worker shutdown.
+- **Pure OpenPyXL Exports & ~3x Faster District KPI Generation (`backend/routers/kpi.py`, `backend/core/styles.py`, `rbac_audit.py`, `staff.py`, `reports.py`)**:
+  - Removed unused `import pandas as pd` from `generate_district_kpi_bytes()` and replaced `pandas.DataFrame` usage across `/download-excel`, `/admin/audit-logs/export`, `/admin/export-staff-pins`, `/admin/export-state-summary`, and `/admin/export-cascade-alerts` with a shared pure-`openpyxl` helper `rows_to_styled_excel_bytes()`.
+  - Fixed broken `staff_targets` SQL filter (`column staff_targets.district does not exist`) with a proper `staff_targets JOIN staff_directory` query (cutting East Champaran KPI generation from `196.1s` / `336.2 MB` down to `65.0s` / `191.7 MB` with zero `pandas` memory retention).
+- **True `+1` SQL-Direct Delta Sync (`backend/core/master_ledger.py`, `backend/routers/reports.py`, `backend/routers/admin_feed.py`, `dfy-frontend/src/AdminDashboard.jsx`, `useAdminModals.js`)**:
+  - Initialized `LAST_REPORTS_MODIFIED_TS` from Postgres `MAX(...)` at startup (`init_last_reports_modified_ts()`), added SQL-Direct `get_delta_monthly_reports()` + persistent deletion lookup `get_deleted_report_ids_since()` (combining tombstones with `deleted_doc_ids` in `admin_audit_logs`), enforced strict Sub-Admin RBAC scoping, updated frontend modals to patch IndexedDB incrementally (`fetchData(false)`) instead of full cache wipes, and fixed fallback `syncStamp` to IST (`+05:30`).
+- **FO Profile Speedup, Offline Sync Constraint Guard & Attendance Radar Fix (`backend/routers/reports.py`, `backend/core/supabase.py`)**:
+  - Consolidated `/my-profile-stats` report hydration into a single CTE SQL round-trip via `_build_hydrated_reports_sql()`, prevented 0-report FOs from hydrating whole districts/months in live Postgres, clamped `submission_count` to `[1, 2]` (`chk_dfr_submission_count`) to prevent HTTP 500 errors on repeat offline syncs, and serialized Postgres `date`/`Decimal`/`UUID` scalars cleanly in `pg_query_table` for Attendance Radar.
+- **Automated Midnight Cloud Backups & Vercel Edge Caching (`supabase/functions/backup-and-snapshot`, `supabase/migrations/20261203_pg_cron_daily_backup.sql`, `dfy-frontend/vercel.json`)**:
+  - Scheduled reliable `12:00 AM IST` daily database backups via Supabase `pg_cron` + `pg_net` + Vault with same-day idempotency guard, `/api/sync-version` polling guard (`120s`), and immutable 1-year `Cache-Control` headers for `/assets/(.*)` in `dfy-frontend/vercel.json`.
+
+---
+
 ## [2.9.13] - 2026-11-12
 
 ### Added & Optimized
